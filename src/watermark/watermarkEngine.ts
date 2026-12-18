@@ -649,6 +649,111 @@ export function detectWatermarkCandidate(
     bestScore = rScore * bestMatch.layout.prior;
   }
 
+  // Stage 3: Joint (x, y, size, gain) edge-energy minimization to eliminate 1-2px dark/bright halos
+  let optimalGain = bestMatch ? bestMatch.layout.gain : 1.0;
+
+  if (bestMatch && bestMatch.rawScore >= 0.15) {
+    const computeEdgeEnergy = (cx: number, cy: number, sz: number, gain: number): number => {
+      if (cx < 1 || cy < 1 || cx + sz >= width - 1 || cy + sz >= height - 1 || sz < 12) {
+        return Number.POSITIVE_INFINITY;
+      }
+      const tmpl = getAlphaTemplateData(bgImg, sz);
+      const { alphas, gradMag } = tmpl;
+      const data = imageData.data;
+
+      // Unblend luminance into a tiny scratch buffer for this candidate
+      const u = new Float32Array(sz * sz);
+      for (let r = 0; r < sz; r++) {
+        const imgRow = cy + r;
+        for (let c = 0; c < sz; c++) {
+          const idx = r * sz + c;
+          const imgIdx = (imgRow * width + (cx + c)) * 4;
+          const lum = 0.299 * data[imgIdx] + 0.587 * data[imgIdx + 1] + 0.114 * data[imgIdx + 2];
+          let a = alphas[idx] * gain;
+          if (a >= ALPHA_THRESHOLD) {
+            a = Math.min(a, MAX_ALPHA);
+            u[idx] = Math.max(0, Math.min(255, (lum - a * LOGO_VALUE) / (1.0 - a)));
+          } else {
+            u[idx] = lum;
+          }
+        }
+      }
+
+      // Measure residual gradient energy weighted around the watermark's edge pixels
+      let energy = 0;
+      let weightSum = 0;
+      for (let r = 1; r < sz - 1; r++) {
+        for (let c = 1; c < sz - 1; c++) {
+          const idx = r * sz + c;
+          const w = gradMag[idx] + (alphas[idx] > 0.05 ? 0.08 : 0);
+          if (w < 0.02) continue;
+          const gx = u[idx + 1] - u[idx - 1];
+          const gy = u[idx + sz] - u[idx - sz];
+          energy += w * (gx * gx + gy * gy);
+          weightSum += w;
+        }
+      }
+
+      return weightSum > 0 ? energy / weightSum : Number.POSITIVE_INFINITY;
+    };
+
+    let bestX = bestMatch.x;
+    let bestY = bestMatch.y;
+    let bestS = bestMatch.size;
+    let bestG = optimalGain;
+    let bestEnergy = computeEdgeEnergy(bestX, bestY, bestS, bestG);
+
+    // 3a. Refine size jointly with centered (x, y) shift
+    const sizeDeltas = [-6, -4, -2, -1, 1, 2, 4, 6];
+    for (const ds of sizeDeltas) {
+      const candS = Math.max(16, Math.min(minDim - 8, bestS + ds));
+      const shift = Math.round(-ds / 2);
+      const e = computeEdgeEnergy(bestX + shift, bestY + shift, candS, bestG);
+      if (e < bestEnergy) {
+        bestEnergy = e;
+        bestS = candS;
+        bestX = bestX + shift;
+        bestY = bestY + shift;
+      }
+    }
+
+    // 3b. Refine gain (coarse then fine)
+    for (const g of [0.5, 0.65, 0.8, 0.9, 1.0, 1.1, 1.2]) {
+      const e = computeEdgeEnergy(bestX, bestY, bestS, g);
+      if (e < bestEnergy) {
+        bestEnergy = e;
+        bestG = g;
+      }
+    }
+    for (let dg = -0.1; dg <= 0.101; dg += 0.025) {
+      const g = Math.max(0.2, Math.min(1.6, bestG + dg));
+      const e = computeEdgeEnergy(bestX, bestY, bestS, g);
+      if (e < bestEnergy) {
+        bestEnergy = e;
+        bestG = Math.round(g * 100) / 100;
+      }
+    }
+
+    // 3c. Final 1px (x, y) polish at the optimal size & gain
+    const fx = bestX;
+    const fy = bestY;
+    for (let dy = -2; dy <= 2; dy++) {
+      for (let dx = -2; dx <= 2; dx++) {
+        const e = computeEdgeEnergy(fx + dx, fy + dy, bestS, bestG);
+        if (e < bestEnergy) {
+          bestEnergy = e;
+          bestX = fx + dx;
+          bestY = fy + dy;
+        }
+      }
+    }
+
+    bestMatch.x = bestX;
+    bestMatch.y = bestY;
+    bestMatch.size = bestS;
+    optimalGain = bestG;
+  }
+
   const confidence = Math.max(0, Math.min(1, bestMatch ? bestMatch.rawScore : 0));
 
   if (!bestMatch || confidence < 0.15) {
@@ -679,7 +784,7 @@ export function detectWatermarkCandidate(
   };
 
   const calculatedOffset = {
-    gain: bestMatch.layout.gain,
+    gain: optimalGain,
     offsetX: bestMatch.x - base.x,
     offsetY: bestMatch.y - base.y,
     sizeScale: bestMatch.size / base.size,

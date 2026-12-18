@@ -15,6 +15,7 @@ import {
   ZoomIn,
   Info,
   StopCircle,
+  Move,
 } from 'lucide-react';
 import {
   WatermarkEngine,
@@ -30,7 +31,9 @@ import {
   VEO3_TEXT_DEFAULTS,
   VIDEO_DEFAULTS,
   getVeoWatermark,
+  getVeo3TextWatermark,
 } from '../watermark/videoWatermarkEngine';
+import { InteractiveBoxOverlay } from './InteractiveBoxOverlay';
 import {
   WatermarkBox,
   WatermarkCandidateMatch,
@@ -92,6 +95,7 @@ export const WatermarkRemover: React.FC = () => {
   // Slider & Magnifier UI
   const [sliderPosition, setSliderPosition] = useState<number>(50); // percentage 0-100
   const [isDraggingSlider, setIsDraggingSlider] = useState<boolean>(false);
+  const [imagePreviewMode, setImagePreviewMode] = useState<'compare' | 'box'>('compare');
   const [showMagnifier, setShowMagnifier] = useState<boolean>(true);
   const [exportFormat, setExportFormat] = useState<'png' | 'jpeg' | 'webp'>('png');
   const [exportQuality, setExportQuality] = useState<number>(0.92);
@@ -308,6 +312,35 @@ export const WatermarkRemover: React.FC = () => {
     setPreset('custom');
     applyImageWatermarkClean(updated);
   };
+
+  const handleImageBoxDrag = useCallback(
+    (next: { x: number; y: number; width: number; height: number }) => {
+      if (!imageDimensions) return;
+      const base = getWatermarkInfo(imageDimensions.width, imageDimensions.height);
+      const isDelogo = options.mode === 'delogo';
+      const updated: WatermarkTunerOptions = isDelogo
+        ? {
+            ...options,
+            offsetX: next.x - base.x,
+            offsetY: next.y - base.y,
+            sizeScale: 1.0,
+            widthScale: Math.max(0.25, Math.min(4.0, next.width / base.width)),
+            heightScale: Math.max(0.25, Math.min(4.0, next.height / base.height)),
+          }
+        : {
+            ...options,
+            offsetX: next.x - base.x,
+            offsetY: next.y - base.y,
+            sizeScale: Math.max(0.25, Math.min(3.0, next.width / base.size)),
+            widthScale: 1.0,
+            heightScale: 1.0,
+          };
+      setOptions(updated);
+      setPreset('custom');
+      applyImageWatermarkClean(updated);
+    },
+    [imageDimensions, options, applyImageWatermarkClean]
+  );
 
   const handlePresetSelect = (presetKey: WatermarkPresetKey) => {
     if (!imageDimensions) return;
@@ -593,6 +626,97 @@ export const WatermarkRemover: React.FC = () => {
     renderVideoPreviewFromCache(resetOpts);
   };
 
+  const handleVideoBoxDrag = useCallback(
+    (next: { x: number; y: number; width: number; height: number }) => {
+      if (!videoDimensions) return;
+      const isDelogo = (videoOptions.mode ?? 'delogo') === 'delogo';
+      const base = isDelogo
+        ? getVeo3TextWatermark(videoDimensions.width, videoDimensions.height)
+        : getVeoWatermark(videoDimensions.width, videoDimensions.height);
+
+      const updated: WatermarkTunerOptions = isDelogo
+        ? {
+            ...videoOptions,
+            offsetX: next.x - base.x,
+            offsetY: next.y - base.y,
+            sizeScale: 1.0,
+            widthScale: Math.max(0.25, Math.min(4.0, next.width / base.width)),
+            heightScale: Math.max(0.25, Math.min(4.0, next.height / base.height)),
+          }
+        : {
+            ...videoOptions,
+            offsetX: next.x - base.x,
+            offsetY: next.y - base.y,
+            sizeScale: Math.max(0.25, Math.min(3.0, next.width / base.size)),
+            widthScale: 1.0,
+            heightScale: 1.0,
+          };
+      setVideoOptions(updated);
+      setVideoPreset('custom');
+      renderVideoPreviewFromCache(updated);
+    },
+    [videoDimensions, videoOptions, renderVideoPreviewFromCache]
+  );
+
+  // Keyboard arrow-key 1px nudging (Shift + Arrow = 10px) for active image or video watermark box
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+
+      const step = e.shiftKey ? 10 : 1;
+      let dx = 0;
+      let dy = 0;
+      if (e.key === 'ArrowLeft') dx = -step;
+      else if (e.key === 'ArrowRight') dx = step;
+      else if (e.key === 'ArrowUp') dy = -step;
+      else if (e.key === 'ArrowDown') dy = step;
+      else return;
+
+      if (activeTab === 'image' && imageFile) {
+        e.preventDefault();
+        const updated: WatermarkTunerOptions = {
+          ...options,
+          offsetX: options.offsetX + dx,
+          offsetY: options.offsetY + dy,
+        };
+        setOptions(updated);
+        setPreset('custom');
+        applyImageWatermarkClean(updated);
+      } else if (activeTab === 'video' && videoFile && !videoCleanedUrl) {
+        e.preventDefault();
+        const updated: WatermarkTunerOptions = {
+          ...videoOptions,
+          offsetX: videoOptions.offsetX + dx,
+          offsetY: videoOptions.offsetY + dy,
+        };
+        setVideoOptions(updated);
+        setVideoPreset('custom');
+        renderVideoPreviewFromCache(updated);
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    activeTab,
+    imageFile,
+    options,
+    applyImageWatermarkClean,
+    videoFile,
+    videoCleanedUrl,
+    videoOptions,
+    renderVideoPreviewFromCache,
+  ]);
+
   const handleStartProcessVideo = async () => {
     const activeVideoEngine = videoEngineRef.current || videoEngine;
     if (!activeVideoEngine || !videoFile) return;
@@ -801,12 +925,46 @@ export const WatermarkRemover: React.FC = () => {
                     </button>
                   </div>
 
-                  {/* Before / After Comparison Slider */}
+                  {/* Preview Mode Switcher: Compare Slider vs Move/Resize Box */}
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="inline-flex p-0.5 rounded-lg bg-slate-950/70 border border-slate-800">
+                      <button
+                        type="button"
+                        onClick={() => setImagePreviewMode('compare')}
+                        className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
+                          imagePreviewMode === 'compare'
+                            ? 'bg-slate-800 text-white'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        Compare slider
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setImagePreviewMode('box')}
+                        className={`inline-flex items-center space-x-1 px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
+                          imagePreviewMode === 'box'
+                            ? 'bg-slate-800 text-white'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        <Move className="w-3 h-3" />
+                        <span>Move &amp; resize box</span>
+                      </button>
+                    </div>
+                    <span className="text-[11px] text-slate-500 hidden sm:inline">
+                      Arrow keys = 1px nudge · Shift + Arrow = 10px
+                    </span>
+                  </div>
+
+                  {/* Before / After Comparison Slider OR Interactive Drag/Resize Overlay */}
                   <div
                     ref={containerRef}
-                    className="relative w-full aspect-square sm:aspect-video max-h-[520px] bg-black/80 rounded-xl overflow-hidden select-none border border-slate-800/80 cursor-ew-resize"
-                    onMouseDown={onMouseDown}
-                    onTouchStart={onTouchStart}
+                    className={`relative w-full aspect-square sm:aspect-video max-h-[520px] bg-black/80 rounded-xl overflow-hidden select-none border border-slate-800/80 ${
+                      imagePreviewMode === 'compare' ? 'cursor-ew-resize' : 'cursor-default'
+                    }`}
+                    onMouseDown={imagePreviewMode === 'compare' ? onMouseDown : undefined}
+                    onTouchStart={imagePreviewMode === 'compare' ? onTouchStart : undefined}
                   >
                     {/* Original Image (Underneath) */}
                     <img
@@ -815,8 +973,8 @@ export const WatermarkRemover: React.FC = () => {
                       className="absolute inset-0 w-full h-full object-contain pointer-events-none"
                     />
 
-                    {/* Cleaned Image (Clipped on top) */}
-                    {cleanedImageSrc && (
+                    {/* Cleaned Image (Clipped on top in Compare mode) */}
+                    {cleanedImageSrc && imagePreviewMode === 'compare' && (
                       <div
                         className="absolute inset-0 w-full h-full overflow-hidden pointer-events-none"
                         style={{
@@ -831,27 +989,43 @@ export const WatermarkRemover: React.FC = () => {
                       </div>
                     )}
 
-                    {/* Slider Line & Handle */}
-                    <div
-                      className="absolute top-0 bottom-0 w-px bg-white/70 pointer-events-none"
-                      style={{ left: `${sliderPosition}%` }}
-                    >
-                      <div className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-6 h-6 rounded-full bg-slate-900 border border-white/80 shadow-md flex items-center justify-center text-white text-[10px]">
-                        ↔
-                      </div>
-                    </div>
+                    {/* Slider Line & Handle (Compare mode) */}
+                    {imagePreviewMode === 'compare' && (
+                      <>
+                        <div
+                          className="absolute top-0 bottom-0 w-px bg-white/70 pointer-events-none"
+                          style={{ left: `${sliderPosition}%` }}
+                        >
+                          <div className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-6 h-6 rounded-full bg-slate-900 border border-white/80 shadow-md flex items-center justify-center text-white text-[10px]">
+                            ↔
+                          </div>
+                        </div>
 
-                    {/* Left/Right Floating Badges */}
-                    <div className="absolute top-3 left-3 px-2 py-1 rounded bg-slate-950/80 backdrop-blur-sm text-slate-200 text-xs font-mono tabular-nums border border-slate-800">
-                      Cleaned ({Math.round(sliderPosition)}%)
-                    </div>
-                    <div className="absolute top-3 right-3 px-2 py-1 rounded bg-slate-950/80 backdrop-blur-sm text-slate-400 text-xs font-mono tabular-nums border border-slate-800">
-                      Original ({Math.round(100 - sliderPosition)}%)
-                    </div>
+                        <div className="absolute top-3 left-3 px-2 py-1 rounded bg-slate-950/80 backdrop-blur-sm text-slate-200 text-xs font-mono tabular-nums border border-slate-800">
+                          Cleaned ({Math.round(sliderPosition)}%)
+                        </div>
+                        <div className="absolute top-3 right-3 px-2 py-1 rounded bg-slate-950/80 backdrop-blur-sm text-slate-400 text-xs font-mono tabular-nums border border-slate-800">
+                          Original ({Math.round(100 - sliderPosition)}%)
+                        </div>
+                      </>
+                    )}
+
+                    {/* Interactive Draggable / Resizable Box (Move & resize mode) */}
+                    {imagePreviewMode === 'box' && imageDimensions && watermarkBox && (
+                      <InteractiveBoxOverlay
+                        mediaWidth={imageDimensions.width}
+                        mediaHeight={imageDimensions.height}
+                        box={watermarkBox}
+                        lockAspect={(options.mode ?? 'alpha') === 'alpha'}
+                        onChangeBox={handleImageBoxDrag}
+                      />
+                    )}
                   </div>
 
                   <p className="text-center text-xs text-slate-500">
-                    Drag the slider horizontally to compare before and after unblending
+                    {imagePreviewMode === 'compare'
+                      ? 'Drag the slider horizontally to compare before and after · Use Arrow keys for 1px nudge'
+                      : 'Drag the blue box directly onto the watermark or pull corner handles to resize · Check 3x zoom below'}
                   </p>
                 </div>
 
@@ -1245,10 +1419,19 @@ export const WatermarkRemover: React.FC = () => {
                           <img
                             src={videoFrameOriginal}
                             alt="Original frame"
-                            className="w-full h-full object-contain"
+                            className="w-full h-full object-contain pointer-events-none"
                           />
-                          <span className="absolute bottom-2 left-2 px-2 py-0.5 rounded bg-black/80 text-[10px] text-slate-400 border border-slate-800">
-                            Original frame
+                          {videoDimensions && videoWatermarkBox && (
+                            <InteractiveBoxOverlay
+                              mediaWidth={videoDimensions.width}
+                              mediaHeight={videoDimensions.height}
+                              box={videoWatermarkBox}
+                              lockAspect={(videoOptions.mode ?? 'delogo') === 'alpha'}
+                              onChangeBox={handleVideoBoxDrag}
+                            />
+                          )}
+                          <span className="absolute bottom-2 left-2 px-2 py-0.5 rounded bg-black/80 text-[10px] text-slate-400 border border-slate-800 pointer-events-none">
+                            Original (drag box to align)
                           </span>
                         </div>
                         <div className="relative aspect-video bg-black/80 rounded-xl overflow-hidden border border-slate-700/80">
