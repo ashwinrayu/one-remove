@@ -1016,7 +1016,7 @@ export const WatermarkRemover: React.FC = () => {
                         mediaWidth={imageDimensions.width}
                         mediaHeight={imageDimensions.height}
                         box={watermarkBox}
-                        lockAspect={(options.mode ?? 'alpha') === 'alpha'}
+                        lockAspect={options.mode !== 'delogo'}
                         onChangeBox={handleImageBoxDrag}
                       />
                     )}
@@ -1110,7 +1110,23 @@ export const WatermarkRemover: React.FC = () => {
                     <label className="text-xs font-medium text-slate-300 block">
                       Removal method
                     </label>
-                    <div className="grid grid-cols-2 gap-2">
+                    <div className="grid grid-cols-3 gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const updated: WatermarkTunerOptions = { ...options, mode: 'smart', feather: options.feather ?? 2 };
+                          setOptions(updated);
+                          applyImageWatermarkClean(updated);
+                        }}
+                        className={`p-2 rounded-lg text-xs font-medium border text-left transition-colors cursor-pointer ${
+                          (options.mode ?? 'smart') === 'smart'
+                            ? 'bg-slate-800 border-sky-500/80 text-white'
+                            : 'bg-slate-950/60 border-slate-800 text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        <span className="block font-medium">Smart star</span>
+                        <span className="text-[10px] text-slate-500 font-mono">Zero halo</span>
+                      </button>
                       <button
                         type="button"
                         onClick={() => {
@@ -1119,13 +1135,13 @@ export const WatermarkRemover: React.FC = () => {
                           applyImageWatermarkClean(updated);
                         }}
                         className={`p-2 rounded-lg text-xs font-medium border text-left transition-colors cursor-pointer ${
-                          (options.mode ?? 'alpha') === 'alpha'
+                          options.mode === 'alpha'
                             ? 'bg-slate-800 border-sky-500/80 text-white'
                             : 'bg-slate-950/60 border-slate-800 text-slate-400 hover:text-slate-200'
                         }`}
                       >
-                        <span className="block font-medium">Reverse alpha</span>
-                        <span className="text-[10px] text-slate-500 font-mono">Exact unblend</span>
+                        <span className="block font-medium">Alpha</span>
+                        <span className="text-[10px] text-slate-500 font-mono">Unblend</span>
                       </button>
                       <button
                         type="button"
@@ -1140,8 +1156,8 @@ export const WatermarkRemover: React.FC = () => {
                             : 'bg-slate-950/60 border-slate-800 text-slate-400 hover:text-slate-200'
                         }`}
                       >
-                        <span className="block font-medium">Delogo patch</span>
-                        <span className="text-[10px] text-slate-500 font-mono">Clipped / JPEG</span>
+                        <span className="block font-medium">Delogo</span>
+                        <span className="text-[10px] text-slate-500 font-mono">Rect patch</span>
                       </button>
                     </div>
                   </div>

@@ -3,6 +3,7 @@ import {
   calculateAlphaMap,
   removeWatermark,
   delogoRegion,
+  inpaintStarMask,
   suppressWatermarkEdgeHalo,
   getWatermarkInfo,
   getAdaptiveImagePreset,
@@ -307,6 +308,73 @@ describe('Gemini Watermark Remover Engine', () => {
       expect(data[extIdx]).toBe(50);
       expect(data[extIdx + 1]).toBe(60);
       expect(data[extIdx + 2]).toBe(70);
+    });
+  });
+
+  describe('inpaintStarMask (SOR Harmonic Star-Contour Fill)', () => {
+    it('completely removes a bright clipped star on a bright studio gradient with zero outline halo', () => {
+      const w = 32;
+      const h = 32;
+      const data = new Uint8ClampedArray(w * h * 4);
+      const alpha = new Float32Array(w * h);
+
+      // Realistic bright studio backdrop with subtle horizontal lighting gradient (210..235)
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const val = Math.round(210 + (x / w) * 25);
+          const p = (y * w + x) * 4;
+          data[p] = val;
+          data[p + 1] = val;
+          data[p + 2] = val;
+          data[p + 3] = 255;
+        }
+      }
+
+      // Stamp a clipped bright white 4-point star (RGB 255) + 1px dark JPEG ringing halo (RGB 180)
+      const cx = 16;
+      const cy = 16;
+      for (let y = 8; y <= 24; y++) {
+        for (let x = 8; x <= 24; x++) {
+          const dx = Math.abs(x - cx);
+          const dy = Math.abs(y - cy);
+          const starDist = Math.pow(dx, 0.7) + Math.pow(dy, 0.7);
+          if (starDist <= 5.2) {
+            alpha[y * w + x] = 0.55;
+            const p = (y * w + x) * 4;
+            data[p] = 255;
+            data[p + 1] = 255;
+            data[p + 2] = 255;
+          } else if (starDist <= 6.0) {
+            // Simulate 1px JPEG ringing right outside the star
+            const p = (y * w + x) * 4;
+            data[p] = 180;
+            data[p + 1] = 180;
+            data[p + 2] = 180;
+          }
+        }
+      }
+
+      const mockImageData = {
+        width: w,
+        height: h,
+        data,
+        colorSpace: 'srgb',
+      } as unknown as ImageData;
+
+      inpaintStarMask(mockImageData, alpha, 2);
+
+      // Center of star (16, 16) expected gradient value = Math.round(210 + 16/32 * 25) = 223
+      const centerP = (16 * w + 16) * 4;
+      expect(Math.abs(data[centerP] - 223)).toBeLessThanOrEqual(4);
+
+      // Former JPEG ringing ring must also be smooth (no dark 180 outline remaining!)
+      let minValInStarBox = 255;
+      for (let y = 8; y <= 24; y++) {
+        for (let x = 8; x <= 24; x++) {
+          minValInStarBox = Math.min(minValInStarBox, data[(y * w + x) * 4]);
+        }
+      }
+      expect(minValInStarBox).toBeGreaterThanOrEqual(210);
     });
   });
 });

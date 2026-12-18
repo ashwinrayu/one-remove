@@ -28,7 +28,7 @@ export interface UserDailyQuota {
 
 export type WatermarkPresetKey = 'new' | 'classic' | 'veo3' | 'veo' | 'corner' | 'sparkle' | 'custom';
 
-export type WatermarkRemovalMode = 'alpha' | 'delogo';
+export type WatermarkRemovalMode = 'smart' | 'alpha' | 'delogo';
 
 export interface WatermarkBox {
   x: number;
