@@ -18,6 +18,7 @@ import {
   delogoRegion,
   detectVideoSparkleWatermark,
   getRoi,
+  inpaintStarMask,
   removeWatermark,
   resolveBox,
   suppressWatermarkEdgeHalo,
@@ -190,7 +191,7 @@ export class VideoWatermarkEngine {
       return { wm, roi };
     }
 
-    // Reverse alpha compositing mode (Veo / Flow / Gemini 4-point sparkle)
+    // Reverse alpha or exemplar star-texture fill mode (Veo / Flow / Gemini 4-point sparkle)
     const roi = getRoi(width, height, wm);
     const alpha = buildAlpha(
       wm.size <= 48 ? this.engine.bg48 : this.engine.bg96,
@@ -201,9 +202,13 @@ export class VideoWatermarkEngine {
       opts.subY ?? 0
     );
     const px = ctx.getImageData(roi.x, roi.y, roi.width, roi.height);
-    removeWatermark(px, alpha, { x: 0, y: 0, width: roi.width, height: roi.height });
-    if (opts.haloCleanup !== false) {
-      suppressWatermarkEdgeHalo(px, alpha);
+    if (mode === 'smart') {
+      inpaintStarMask(px, alpha, opts.feather ?? 2);
+    } else {
+      removeWatermark(px, alpha, { x: 0, y: 0, width: roi.width, height: roi.height });
+      if (opts.haloCleanup !== false) {
+        suppressWatermarkEdgeHalo(px, alpha);
+      }
     }
     ctx.putImageData(px, roi.x, roi.y);
     return { wm, roi };
@@ -442,7 +447,14 @@ export class VideoWatermarkEngine {
       };
     } else {
       roi = getRoi(width, height, wm);
-      alpha = buildAlpha(this.engine.bg96, roi, wm, opts.gain ?? VIDEO_DEFAULTS.gain);
+      alpha = buildAlpha(
+        wm.size <= 48 ? this.engine.bg48 : this.engine.bg96,
+        roi,
+        wm,
+        opts.gain ?? VIDEO_DEFAULTS.gain,
+        opts.subX ?? 0,
+        opts.subY ?? 0
+      );
     }
     const region = { x: 0, y: 0, width: roi.width, height: roi.height };
 
@@ -518,9 +530,13 @@ export class VideoWatermarkEngine {
       if (mode === 'delogo' && delogoLocalBox) {
         delogoRegion(px, delogoLocalBox, feather);
       } else if (alpha) {
-        removeWatermark(px, alpha, region);
-        if (opts.haloCleanup !== false) {
-          suppressWatermarkEdgeHalo(px, alpha);
+        if (mode === 'smart') {
+          inpaintStarMask(px, alpha, opts.feather ?? 2);
+        } else {
+          removeWatermark(px, alpha, region);
+          if (opts.haloCleanup !== false) {
+            suppressWatermarkEdgeHalo(px, alpha);
+          }
         }
       }
       ctx.putImageData(px, roi.x, roi.y);

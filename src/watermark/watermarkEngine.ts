@@ -1385,13 +1385,41 @@ export function detectVideoSparkleWatermark(
     }
   }
 
+  // Stage 1b: If standard Veo/Flow presets didn't lock strongly (< 0.50), scan bottom-right quadrant
+  if (bestScore < 0.5) {
+    const scanW = Math.min(width, Math.max(160, Math.round(width * 0.28)));
+    const scanH = Math.min(height, Math.max(160, Math.round(height * 0.28)));
+    const startX = Math.max(0, width - scanW);
+    const startY = Math.max(0, height - scanH);
+    const sizes = Array.from(
+      new Set([baseSize, 48, 64, 72, 96].filter((s) => s >= 20 && s <= Math.min(scanW, scanH) - 4))
+    );
+    for (const s of sizes) {
+      const step = Math.max(8, Math.round(s * 0.25));
+      for (let sy = startY; sy <= height - s - 4; sy += step) {
+        for (let sx = startX; sx <= width - s - 4; sx += step) {
+          const { score } = evaluateCandidateMatch(imageData, width, height, bgImg, {
+            x: sx,
+            y: sy,
+            size: s,
+          });
+          if (score > bestScore) {
+            bestScore = score;
+            best = { presetKey: 'veo', x: sx, y: sy, size: s, gain: 0.75, prior: 1.0 };
+          }
+        }
+      }
+    }
+  }
+
   // Stage 2: Local coarse refinement (±12px, step 3) then fine refinement (±3px, step 1)
   let refinedX = best.x;
   let refinedY = best.y;
+  let refinedS = best.size;
   let refinedRawScore = evaluateCandidateMatch(imageData, width, height, bgImg, {
     x: refinedX,
     y: refinedY,
-    size: best.size,
+    size: refinedS,
   }).score;
 
   if (refinedRawScore >= 0.12) {
@@ -1402,7 +1430,7 @@ export function detectVideoSparkleWatermark(
         const { score } = evaluateCandidateMatch(imageData, width, height, bgImg, {
           x: nx,
           y: ny,
-          size: best.size,
+          size: refinedS,
         });
         if (score > refinedRawScore) {
           refinedRawScore = score;
@@ -1421,7 +1449,7 @@ export function detectVideoSparkleWatermark(
         const { score } = evaluateCandidateMatch(imageData, width, height, bgImg, {
           x: nx,
           y: ny,
-          size: best.size,
+          size: refinedS,
         });
         if (score > refinedRawScore) {
           refinedRawScore = score;
@@ -1432,13 +1460,137 @@ export function detectVideoSparkleWatermark(
     }
   }
 
+  // Stage 3: Joint (x, y, size, gain, subX, subY) 0.125px edge-energy minimization for crisp video unblending
+  let optimalGain = best.gain;
+  let optimalSubX = 0;
+  let optimalSubY = 0;
+
+  if (refinedRawScore >= 0.22) {
+    const computeVideoEdgeEnergy = (
+      cx: number,
+      cy: number,
+      sz: number,
+      gain: number,
+      subX: number = 0,
+      subY: number = 0
+    ): number => {
+      if (cx < 1 || cy < 1 || cx + sz >= width - 1 || cy + sz >= height - 1 || sz < 12) {
+        return Number.POSITIVE_INFINITY;
+      }
+      const tmpl = getAlphaTemplateData(bgImg, sz);
+      const { alphas, gradMag } = tmpl;
+      const data = imageData.data;
+      const u = new Float32Array(sz * sz);
+      const hasSub = subX !== 0 || subY !== 0;
+
+      for (let r = 0; r < sz; r++) {
+        const imgRow = cy + r;
+        const sr = hasSub ? r - subY : r;
+        const r0 = Math.max(0, Math.min(sz - 1, Math.floor(sr)));
+        const r1 = Math.max(0, Math.min(sz - 1, r0 + 1));
+        const fr = hasSub ? Math.max(0, Math.min(1, sr - r0)) : 0;
+
+        for (let c = 0; c < sz; c++) {
+          const idx = r * sz + c;
+          const imgIdx = (imgRow * width + (cx + c)) * 4;
+          const lum = 0.299 * data[imgIdx] + 0.587 * data[imgIdx + 1] + 0.114 * data[imgIdx + 2];
+
+          let rawA: number;
+          if (!hasSub) {
+            rawA = alphas[idx];
+          } else {
+            const sc = c - subX;
+            const c0 = Math.max(0, Math.min(sz - 1, Math.floor(sc)));
+            const c1 = Math.max(0, Math.min(sz - 1, c0 + 1));
+            const fc = Math.max(0, Math.min(1, sc - c0));
+            const a00 = alphas[r0 * sz + c0];
+            const a10 = alphas[r0 * sz + c1];
+            const a01 = alphas[r1 * sz + c0];
+            const a11 = alphas[r1 * sz + c1];
+            rawA = (a00 * (1 - fc) + a10 * fc) * (1 - fr) + (a01 * (1 - fc) + a11 * fc) * fr;
+          }
+
+          let a = rawA * gain;
+          if (a >= ALPHA_THRESHOLD) {
+            a = Math.min(a, MAX_ALPHA);
+            u[idx] = Math.max(0, Math.min(255, (lum - a * LOGO_VALUE) / (1.0 - a)));
+          } else {
+            u[idx] = lum;
+          }
+        }
+      }
+
+      let energy = 0;
+      let weightSum = 0;
+      for (let r = 1; r < sz - 1; r++) {
+        for (let c = 1; c < sz - 1; c++) {
+          const idx = r * sz + c;
+          const w = gradMag[idx] + (alphas[idx] > 0.05 ? 0.08 : 0);
+          if (w < 0.02) continue;
+          const gx = u[idx + 1] - u[idx - 1];
+          const gy = u[idx + sz] - u[idx - sz];
+          energy += w * (gx * gx + gy * gy);
+          weightSum += w;
+        }
+      }
+      return weightSum > 0 ? energy / weightSum : Number.POSITIVE_INFINITY;
+    };
+
+    let bestE = computeVideoEdgeEnergy(refinedX, refinedY, refinedS, optimalGain, 0, 0);
+
+    for (const ds of [-4, -2, -1, 1, 2, 4]) {
+      const candS = Math.max(16, Math.min(minDim - 8, refinedS + ds));
+      const shift = Math.round(-ds / 2);
+      const e = computeVideoEdgeEnergy(refinedX + shift, refinedY + shift, candS, optimalGain);
+      if (e < bestE) {
+        bestE = e;
+        refinedS = candS;
+        refinedX += shift;
+        refinedY += shift;
+      }
+    }
+
+    for (const g of [0.45, 0.6, 0.75, 0.9, 1.0, 1.15]) {
+      const e = computeVideoEdgeEnergy(refinedX, refinedY, refinedS, g);
+      if (e < bestE) {
+        bestE = e;
+        optimalGain = g;
+      }
+    }
+
+    for (let sy = -0.5; sy <= 0.501; sy += 0.25) {
+      for (let sx = -0.5; sx <= 0.501; sx += 0.25) {
+        const e = computeVideoEdgeEnergy(refinedX, refinedY, refinedS, optimalGain, sx, sy);
+        if (e < bestE) {
+          bestE = e;
+          optimalSubX = sx;
+          optimalSubY = sy;
+        }
+      }
+    }
+    const baseSX = optimalSubX;
+    const baseSY = optimalSubY;
+    for (let dy = -0.125; dy <= 0.126; dy += 0.125) {
+      for (let dx = -0.125; dx <= 0.126; dx += 0.125) {
+        const sx = Math.max(-0.5, Math.min(0.5, baseSX + dx));
+        const sy = Math.max(-0.5, Math.min(0.5, baseSY + dy));
+        const e = computeVideoEdgeEnergy(refinedX, refinedY, refinedS, optimalGain, sx, sy);
+        if (e < bestE) {
+          bestE = e;
+          optimalSubX = sx;
+          optimalSubY = sy;
+        }
+      }
+    }
+  }
+
   const confidence = Math.max(0, Math.min(1, refinedRawScore));
   const box: WatermarkBox = {
     x: refinedX,
     y: refinedY,
-    size: best.size,
-    width: best.size,
-    height: best.size,
+    size: refinedS,
+    width: refinedS,
+    height: refinedS,
   };
 
   if (confidence < 0.22) {
@@ -1460,10 +1612,13 @@ export function detectVideoSparkleWatermark(
     box,
     options: {
       mode: 'alpha',
-      gain: best.gain,
+      gain: optimalGain,
       offsetX: 0,
       offsetY: 0,
-      sizeScale: best.size / baseSize,
+      sizeScale: refinedS / baseSize,
+      subX: Math.round(optimalSubX * 1000) / 1000,
+      subY: Math.round(optimalSubY * 1000) / 1000,
+      haloCleanup: true,
     },
   };
 }

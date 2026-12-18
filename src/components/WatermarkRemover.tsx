@@ -597,6 +597,9 @@ export const WatermarkRemover: React.FC = () => {
             sizeScale: detection.options?.sizeScale ?? 1.0,
             widthScale: 1.0,
             heightScale: 1.0,
+            subX: detection.options?.subX ?? 0,
+            subY: detection.options?.subY ?? 0,
+            haloCleanup: true,
           };
           initialPreset = detection.presetKey || 'veo';
         }
@@ -1502,7 +1505,7 @@ export const WatermarkRemover: React.FC = () => {
                               mediaWidth={videoDimensions.width}
                               mediaHeight={videoDimensions.height}
                               box={videoWatermarkBox}
-                              lockAspect={(videoOptions.mode ?? 'delogo') === 'alpha'}
+                              lockAspect={(videoOptions.mode ?? 'delogo') !== 'delogo'}
                               onChangeBox={handleVideoBoxDrag}
                               onCommitBox={handleVideoBoxCommit}
                             />
@@ -1668,25 +1671,34 @@ export const WatermarkRemover: React.FC = () => {
                           type="button"
                           onClick={() => handleVideoPresetSelect('veo')}
                           className={`p-2.5 rounded-lg text-xs font-medium border text-left transition-colors cursor-pointer ${
-                            videoPreset === 'veo'
+                            videoPreset === 'veo' && videoOptions.mode !== 'smart'
                               ? 'bg-slate-800 border-sky-500/80 text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]'
                               : 'bg-slate-950/60 border-slate-800 text-slate-400 hover:text-slate-200'
                           }`}
                         >
                           <span className="block font-medium">Veo / Flow sparkle</span>
-                          <span className="text-[10px] text-slate-500 font-mono">Reverse alpha</span>
+                          <span className="text-[10px] text-slate-500 font-mono">Exact unblend</span>
                         </button>
                         <button
                           type="button"
-                          onClick={() => handleVideoPresetSelect('corner')}
+                          onClick={() => {
+                            const updated: WatermarkTunerOptions = {
+                              ...videoOptions,
+                              mode: 'smart',
+                              feather: videoOptions.feather ?? 2,
+                            };
+                            setVideoOptions(updated);
+                            setVideoPreset('sparkle');
+                            renderVideoPreviewFromCache(updated);
+                          }}
                           className={`p-2.5 rounded-lg text-xs font-medium border text-left transition-colors cursor-pointer ${
-                            videoPreset === 'corner'
+                            videoOptions.mode === 'smart'
                               ? 'bg-slate-800 border-sky-500/80 text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]'
                               : 'bg-slate-950/60 border-slate-800 text-slate-400 hover:text-slate-200'
                           }`}
                         >
-                          <span className="block font-medium">Corner sparkle</span>
-                          <span className="text-[10px] text-slate-500 font-mono">Tight corner</span>
+                          <span className="block font-medium">Sparkle texture fill</span>
+                          <span className="text-[10px] text-slate-500 font-mono">Star inpaint</span>
                         </button>
                       </div>
                     </div>
