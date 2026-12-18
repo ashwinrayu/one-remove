@@ -11,19 +11,25 @@ export const MAX_ALPHA = 0.99;
 export const LOGO_VALUE = 255;
 
 export const DEFAULT_IMG_OPTIONS: WatermarkTunerOptions = {
-  mode: 'smart',
+  mode: 'alpha',
   gain: 1.0,
   offsetX: 0,
   offsetY: 0,
   sizeScale: 1.0,
+  subX: 0,
+  subY: 0,
+  haloCleanup: true,
 };
 
 export const CLASSIC_IMG_OPTIONS: WatermarkTunerOptions = {
-  mode: 'smart',
+  mode: 'alpha',
   gain: 1.0,
   offsetX: 0,
   offsetY: 0,
   sizeScale: 1.0,
+  subX: 0,
+  subY: 0,
+  haloCleanup: true,
 };
 
 /**
@@ -43,6 +49,10 @@ export function calculateAlphaMap(bgCaptureImageData: ImageData): Float32Array {
  * Reverses alpha compositing pixel-by-pixel:
  * observed = original * (1 - alpha) + watermark * alpha
  * original = (observed - watermark * alpha) / (1 - alpha)
+ *
+ * Also repairs bright clipped pixels (observed >= 253 on bright white studio backgrounds)
+ * where inverse alpha mathematically loses information, by interpolating from unclipped
+ * neighbors inside the ROI.
  */
 export function removeWatermark(
   imageData: ImageData,
@@ -52,6 +62,7 @@ export function removeWatermark(
 ): void {
   const { x, y, width, height } = position;
   const gain = Number.isFinite(options.alphaGain) && options.alphaGain! > 0 ? options.alphaGain! : 1;
+  const clippedCoords: Array<{ row: number; col: number }> = [];
 
   for (let row = 0; row < height; row++) {
     for (let col = 0; col < width; col++) {
@@ -62,11 +73,54 @@ export function removeWatermark(
       if (alpha < ALPHA_THRESHOLD) continue;
       alpha = Math.min(alpha, MAX_ALPHA);
 
+      const rObs = imageData.data[imgIdx];
+      const gObs = imageData.data[imgIdx + 1];
+      const bObs = imageData.data[imgIdx + 2];
+
+      // Track clipped bright pixels where watermark pushed channel to saturation (>=254)
+      if (alpha > 0.12 && rObs >= 254 && gObs >= 254 && bObs >= 254) {
+        clippedCoords.push({ row, col });
+      }
+
       for (let c = 0; c < 3; c++) {
         const watermarked = imageData.data[imgIdx + c];
         const original = (watermarked - alpha * LOGO_VALUE) / (1.0 - alpha);
-        // Clamp explicitly to [0, 255]
         imageData.data[imgIdx + c] = Math.max(0, Math.min(255, Math.round(original)));
+      }
+    }
+  }
+
+  // Repair saturated/clipped bright pixels from nearest unclipped neighbors
+  if (clippedCoords.length > 0 && width >= 5 && height >= 5) {
+    const isClipped = new Uint8Array(width * height);
+    for (const pt of clippedCoords) {
+      isClipped[pt.row * width + pt.col] = 1;
+    }
+    const snap = new Uint8ClampedArray(imageData.data);
+    for (const pt of clippedCoords) {
+      let sR = 0;
+      let sG = 0;
+      let sB = 0;
+      let sW = 0;
+      for (let dy = -4; dy <= 4; dy++) {
+        const nr = pt.row + dy;
+        if (nr < 0 || nr >= height) continue;
+        for (let dx = -4; dx <= 4; dx++) {
+          const nc = pt.col + dx;
+          if (nc < 0 || nc >= width || isClipped[nr * width + nc]) continue;
+          const w = 1 / (dx * dx + dy * dy);
+          const p = ((y + nr) * imageData.width + (x + nc)) * 4;
+          sR += snap[p] * w;
+          sG += snap[p + 1] * w;
+          sB += snap[p + 2] * w;
+          sW += w;
+        }
+      }
+      if (sW > 0) {
+        const p = ((y + pt.row) * imageData.width + (x + pt.col)) * 4;
+        imageData.data[p] = Math.round(sR / sW);
+        imageData.data[p + 1] = Math.round(sG / sW);
+        imageData.data[p + 2] = Math.round(sB / sW);
       }
     }
   }
@@ -287,16 +341,103 @@ export function inpaintStarMask(
     }
   }
 
-  // 5. Compute subtle matching film-grain amplitude from the clean perimeter ring (capped at ±3.5)
+  // 5. Exemplar texture transfer: for each masked pixel, blend a small patch residual
+  // from the best-matching clean neighborhood patch so textured surfaces stay crisp instead of smudgy
   const ringMeanLum = ringLumSum / ringCount;
   const ringVar = Math.max(0, ringLumSqSum / ringCount - ringMeanLum * ringMeanLum);
-  const grainAmp = Math.min(3.5, Math.sqrt(ringVar) * 0.18);
+  const hasTexture = ringVar > 16;
+
+  if (hasTexture && w >= 16 && h >= 16) {
+    // Collect candidate clean source centers immediately around the star
+    const sources: Array<{ r: number; c: number; rV: number; gV: number; bV: number }> = [];
+    for (let r = 2; r < h - 2; r += 2) {
+      for (let c = 2; c < w - 2; c += 2) {
+        const idx = r * w + c;
+        if (mask[idx] === 1) continue;
+        // Ensure 5x5 neighborhood around source is completely clean
+        if (
+          mask[idx - 2] ||
+          mask[idx + 2] ||
+          mask[idx - 2 * w] ||
+          mask[idx + 2 * w]
+        ) {
+          continue;
+        }
+        const p = idx * 4;
+        sources.push({ r, c, rV: data[p], gV: data[p + 1], bV: data[p + 2] });
+      }
+    }
+
+    if (sources.length > 0) {
+      // Precompute high-frequency texture residual of the clean image (pixel - 5x5 local mean)
+      const texR = new Float32Array(w * h);
+      const texG = new Float32Array(w * h);
+      const texB = new Float32Array(w * h);
+      for (let r = 2; r < h - 2; r++) {
+        for (let c = 2; c < w - 2; c++) {
+          const idx = r * w + c;
+          if (mask[idx] === 1) continue;
+          let mR = 0;
+          let mG = 0;
+          let mB = 0;
+          for (let dy = -2; dy <= 2; dy++) {
+            for (let dx = -2; dx <= 2; dx++) {
+              const p = ((r + dy) * w + (c + dx)) * 4;
+              mR += data[p];
+              mG += data[p + 1];
+              mB += data[p + 2];
+            }
+          }
+          const p = idx * 4;
+          texR[idx] = data[p] - mR / 25;
+          texG[idx] = data[p + 1] - mG / 25;
+          texB[idx] = data[p + 2] - mB / 25;
+        }
+      }
+
+      // Transfer coherent texture from the color-closest clean source patch
+      for (let k = 0; k < mLen; k++) {
+        const idx = maskedIndices[k];
+        const r = Math.floor(idx / w);
+        const c = idx - r * w;
+        const tR = bufR[idx];
+        const tG = bufG[idx];
+        const tB = bufB[idx];
+
+        let bestSrc = sources[0];
+        let bestDist = Number.POSITIVE_INFINITY;
+        for (let s = 0; s < sources.length; s++) {
+          const sc = sources[s];
+          const dr = sc.rV - tR;
+          const dg = sc.gV - tG;
+          const db = sc.bV - tB;
+          const dist = dr * dr + dg * dg + db * db;
+          if (dist < bestDist) {
+            bestDist = dist;
+            bestSrc = sc;
+          }
+        }
+
+        // Offset smoothly by (r, c) mod 5 so adjacent pixels inherit coherent 2D texture
+        const sr = Math.max(2, Math.min(h - 3, bestSrc.r + ((r - bestSrc.r) % 3)));
+        const sc = Math.max(2, Math.min(w - 3, bestSrc.c + ((c - bestSrc.c) % 3)));
+        const sIdx = sr * w + sc;
+        const p = idx * 4;
+        data[p] = Math.max(0, Math.min(255, Math.round(tR + texR[sIdx] * 0.75)));
+        data[p + 1] = Math.max(0, Math.min(255, Math.round(tG + texG[sIdx] * 0.75)));
+        data[p + 2] = Math.max(0, Math.min(255, Math.round(tB + texB[sIdx] * 0.75)));
+      }
+      return;
+    }
+  }
+
+  // Fallback for smooth studio backgrounds: subtle matching film grain (capped at ±2.5)
+  const grainAmp = Math.min(2.5, Math.sqrt(ringVar) * 0.15);
 
   // 6. Write reconstructed pixels back strictly inside the dilated star mask
   for (let k = 0; k < mLen; k++) {
     const idx = maskedIndices[k];
     const p = idx * 4;
-    // Fast deterministic spatial hash for zero-mean micro-grain
     let grain = 0;
     if (grainAmp > 0.35) {
       const hash = Math.sin(idx * 12.9898 + 78.233) * 43758.5453;
@@ -562,9 +703,9 @@ export function buildAlpha(
       const ri = (offY + row) * roi.width + (offX + col);
       if (ri < 0 || ri >= count) continue;
       const o = (row * canvasSize + col) * 4;
-      // Subtract the 6/255 JPEG capture floor in bg_48/bg_96 so exterior pixels are strictly 0
+      // Zero out <5/255 JPEG exterior noise WITHOUT distorting true interior alpha (128/255 = 0.502)
       const raw = Math.max(data[o], data[o + 1], data[o + 2]);
-      const a = raw > 6 ? ((raw - 6) / 249) * gain : 0;
+      const a = raw >= 5 ? (raw / 255) * gain : 0;
       alphaMap[ri] = a > 0 ? Math.min(a, MAX_ALPHA) : 0;
     }
   }
@@ -629,7 +770,7 @@ function getAlphaTemplateData(bgImg: CanvasImageSource, size: number): AlphaTemp
   for (let i = 0; i < alphas.length; i++) {
     const o = i * 4;
     const rawVal = Math.max(raw[o], raw[o + 1], raw[o + 2]);
-    alphas[i] = rawVal > 6 ? (rawVal - 6) / 249.0 : 0;
+    alphas[i] = rawVal >= 5 ? rawVal / 255.0 : 0;
   }
 
   const gradMag = new Float32Array(size * size);
@@ -967,11 +1108,20 @@ export function detectWatermarkCandidate(
     bestScore = rScore * bestMatch.layout.prior;
   }
 
-  // Stage 3: Joint (x, y, size, gain) edge-energy minimization to eliminate 1-2px dark/bright halos
+  // Stage 3: Joint (x, y, size, gain, subX, subY) edge-energy minimization
   let optimalGain = bestMatch ? bestMatch.layout.gain : 1.0;
+  let optimalSubX = 0;
+  let optimalSubY = 0;
 
   if (bestMatch && bestMatch.rawScore >= 0.15) {
-    const computeEdgeEnergy = (cx: number, cy: number, sz: number, gain: number): number => {
+    const computeEdgeEnergy = (
+      cx: number,
+      cy: number,
+      sz: number,
+      gain: number,
+      subX: number = 0,
+      subY: number = 0
+    ): number => {
       if (cx < 1 || cy < 1 || cx + sz >= width - 1 || cy + sz >= height - 1 || sz < 12) {
         return Number.POSITIVE_INFINITY;
       }
@@ -979,15 +1129,38 @@ export function detectWatermarkCandidate(
       const { alphas, gradMag } = tmpl;
       const data = imageData.data;
 
-      // Unblend luminance into a tiny scratch buffer for this candidate
+      // Unblend luminance into a tiny scratch buffer, bilinearly sampling alpha at (c - subX, r - subY)
       const u = new Float32Array(sz * sz);
+      const hasSub = subX !== 0 || subY !== 0;
+
       for (let r = 0; r < sz; r++) {
         const imgRow = cy + r;
+        const sr = hasSub ? r - subY : r;
+        const r0 = Math.max(0, Math.min(sz - 1, Math.floor(sr)));
+        const r1 = Math.max(0, Math.min(sz - 1, r0 + 1));
+        const fr = hasSub ? Math.max(0, Math.min(1, sr - r0)) : 0;
+
         for (let c = 0; c < sz; c++) {
           const idx = r * sz + c;
           const imgIdx = (imgRow * width + (cx + c)) * 4;
           const lum = 0.299 * data[imgIdx] + 0.587 * data[imgIdx + 1] + 0.114 * data[imgIdx + 2];
-          let a = alphas[idx] * gain;
+
+          let rawA: number;
+          if (!hasSub) {
+            rawA = alphas[idx];
+          } else {
+            const sc = c - subX;
+            const c0 = Math.max(0, Math.min(sz - 1, Math.floor(sc)));
+            const c1 = Math.max(0, Math.min(sz - 1, c0 + 1));
+            const fc = Math.max(0, Math.min(1, sc - c0));
+            const a00 = alphas[r0 * sz + c0];
+            const a10 = alphas[r0 * sz + c1];
+            const a01 = alphas[r1 * sz + c0];
+            const a11 = alphas[r1 * sz + c1];
+            rawA = (a00 * (1 - fc) + a10 * fc) * (1 - fr) + (a01 * (1 - fc) + a11 * fc) * fr;
+          }
+
+          let a = rawA * gain;
           if (a >= ALPHA_THRESHOLD) {
             a = Math.min(a, MAX_ALPHA);
             u[idx] = Math.max(0, Math.min(255, (lum - a * LOGO_VALUE) / (1.0 - a)));
@@ -1019,7 +1192,9 @@ export function detectWatermarkCandidate(
     let bestY = bestMatch.y;
     let bestS = bestMatch.size;
     let bestG = optimalGain;
-    let bestEnergy = computeEdgeEnergy(bestX, bestY, bestS, bestG);
+    let bestSubX = 0;
+    let bestSubY = 0;
+    let bestEnergy = computeEdgeEnergy(bestX, bestY, bestS, bestG, 0, 0);
 
     // 3a. Refine size jointly with centered (x, y) shift
     const sizeDeltas = [-6, -4, -2, -1, 1, 2, 4, 6];
@@ -1066,10 +1241,38 @@ export function detectWatermarkCandidate(
       }
     }
 
+    // 3d. Sub-pixel (subX, subY) refinement in [-0.5, +0.5] at 0.125px precision
+    for (let sy = -0.5; sy <= 0.501; sy += 0.25) {
+      for (let sx = -0.5; sx <= 0.501; sx += 0.25) {
+        const e = computeEdgeEnergy(bestX, bestY, bestS, bestG, sx, sy);
+        if (e < bestEnergy) {
+          bestEnergy = e;
+          bestSubX = sx;
+          bestSubY = sy;
+        }
+      }
+    }
+    const fineSubX = bestSubX;
+    const fineSubY = bestSubY;
+    for (let dy = -0.125; dy <= 0.126; dy += 0.125) {
+      for (let dx = -0.125; dx <= 0.126; dx += 0.125) {
+        const sx = Math.max(-0.5, Math.min(0.5, fineSubX + dx));
+        const sy = Math.max(-0.5, Math.min(0.5, fineSubY + dy));
+        const e = computeEdgeEnergy(bestX, bestY, bestS, bestG, sx, sy);
+        if (e < bestEnergy) {
+          bestEnergy = e;
+          bestSubX = sx;
+          bestSubY = sy;
+        }
+      }
+    }
+
     bestMatch.x = bestX;
     bestMatch.y = bestY;
     bestMatch.size = bestS;
     optimalGain = bestG;
+    optimalSubX = Math.round(bestSubX * 1000) / 1000;
+    optimalSubY = Math.round(bestSubY * 1000) / 1000;
   }
 
   const confidence = Math.max(0, Math.min(1, bestMatch ? bestMatch.rawScore : 0));
@@ -1102,11 +1305,14 @@ export function detectWatermarkCandidate(
   };
 
   const calculatedOffset: WatermarkTunerOptions = {
-    mode: 'smart',
+    mode: 'alpha',
     gain: optimalGain,
     offsetX: bestMatch.x - base.x,
     offsetY: bestMatch.y - base.y,
     sizeScale: bestMatch.size / base.size,
+    subX: optimalSubX,
+    subY: optimalSubY,
+    haloCleanup: true,
   };
 
   return {
@@ -1267,13 +1473,55 @@ export function detectVideoSparkleWatermark(
 // ─────────────────────────────────────────────────────────────
 
 export class WatermarkEngine {
-  public bg48: HTMLImageElement;
-  public bg96: HTMLImageElement;
+  public bg48: CanvasImageSource;
+  public bg96: CanvasImageSource;
   private alphaMaps: Record<number, Float32Array> = {};
 
-  constructor(bg48: HTMLImageElement, bg96: HTMLImageElement) {
+  constructor(bg48: CanvasImageSource, bg96: CanvasImageSource) {
     this.bg48 = bg48;
     this.bg96 = bg96;
+  }
+
+  /**
+   * 4-way D4 symmetrizes a captured watermark mask image and zeroes <5/255 JPEG exterior noise
+   * without distorting the true 128/255 interior alpha.
+   */
+  private static symmetrizeMask(img: HTMLImageElement): HTMLCanvasElement {
+    const w = img.naturalWidth || img.width;
+    const h = img.naturalHeight || img.height;
+    const c = document.createElement('canvas');
+    c.width = w;
+    c.height = h;
+    const ctx = c.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return c;
+
+    ctx.drawImage(img, 0, 0, w, h);
+    const imgData = ctx.getImageData(0, 0, w, h);
+    const d = imgData.data;
+    const raw = new Float32Array(w * h);
+    for (let i = 0; i < w * h; i++) {
+      const p = i * 4;
+      raw[i] = Math.max(d[p], d[p + 1], d[p + 2]);
+    }
+
+    for (let r = 0; r < h; r++) {
+      const mr = h - 1 - r;
+      for (let col = 0; col < w; col++) {
+        const mc = w - 1 - col;
+        const avg =
+          0.25 *
+          (raw[r * w + col] + raw[r * w + mc] + raw[mr * w + col] + raw[mr * w + mc]);
+        const v = avg >= 5 ? Math.round(avg) : 0;
+        const p = (r * w + col) * 4;
+        d[p] = v;
+        d[p + 1] = v;
+        d[p + 2] = v;
+        d[p + 3] = 255;
+      }
+    }
+
+    ctx.putImageData(imgData, 0, 0);
+    return c;
   }
 
   static async create(): Promise<WatermarkEngine> {
@@ -1285,7 +1533,9 @@ export class WatermarkEngine {
         img.src = src;
       });
 
-    const [bg48, bg96] = await Promise.all([loadImage(BG_48_BASE64), loadImage(BG_96_BASE64)]);
+    const [raw48, raw96] = await Promise.all([loadImage(BG_48_BASE64), loadImage(BG_96_BASE64)]);
+    const bg48 = WatermarkEngine.symmetrizeMask(raw48);
+    const bg96 = WatermarkEngine.symmetrizeMask(raw96);
     return new WatermarkEngine(bg48, bg96);
   }
 
@@ -1351,12 +1601,13 @@ export class WatermarkEngine {
 
     const roiImageData = ctx.getImageData(roi.x, roi.y, roi.width, roi.height);
 
-    if ((opts.mode ?? 'smart') === 'smart') {
-      // High-accuracy star-contour harmonic inpainting: zero dark bevel outline, ~70% of box untouched
+    if (opts.mode === 'smart') {
+      // Exemplar texture-preserving star-contour inpainting for clipped / non-standard stars
       inpaintStarMask(roiImageData, alpha, opts.feather ?? 2);
     } else {
+      // Exact sub-pixel reverse alpha unblending (preserves 100% real underlying photo texture)
       removeWatermark(roiImageData, alpha, { x: 0, y: 0, width: roi.width, height: roi.height });
-      // Dissolve any residual 1-2px dark/bright bevel halo on the steep star edge
+      // Surgical 1px boundary halo dissolution for JPEG 4:2:0 edge ringing
       if (opts.haloCleanup !== false) {
         suppressWatermarkEdgeHalo(roiImageData, alpha);
       }

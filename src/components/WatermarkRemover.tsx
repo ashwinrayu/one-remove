@@ -1174,34 +1174,34 @@ export const WatermarkRemover: React.FC = () => {
                       <button
                         type="button"
                         onClick={() => {
+                          const updated: WatermarkTunerOptions = { ...options, mode: 'alpha', haloCleanup: true };
+                          setOptions(updated);
+                          applyImageWatermarkClean(updated);
+                        }}
+                        className={`p-2 rounded-lg text-xs font-medium border text-left transition-colors cursor-pointer ${
+                          (options.mode ?? 'alpha') === 'alpha'
+                            ? 'bg-slate-800 border-sky-500/80 text-white'
+                            : 'bg-slate-950/60 border-slate-800 text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        <span className="block font-medium">Exact unblend</span>
+                        <span className="text-[10px] text-slate-500 font-mono">Zero blur</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
                           const updated: WatermarkTunerOptions = { ...options, mode: 'smart', feather: options.feather ?? 2 };
                           setOptions(updated);
                           applyImageWatermarkClean(updated);
                         }}
                         className={`p-2 rounded-lg text-xs font-medium border text-left transition-colors cursor-pointer ${
-                          (options.mode ?? 'smart') === 'smart'
+                          options.mode === 'smart'
                             ? 'bg-slate-800 border-sky-500/80 text-white'
                             : 'bg-slate-950/60 border-slate-800 text-slate-400 hover:text-slate-200'
                         }`}
                       >
-                        <span className="block font-medium">Smart star</span>
-                        <span className="text-[10px] text-slate-500 font-mono">Zero halo</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const updated: WatermarkTunerOptions = { ...options, mode: 'alpha' };
-                          setOptions(updated);
-                          applyImageWatermarkClean(updated);
-                        }}
-                        className={`p-2 rounded-lg text-xs font-medium border text-left transition-colors cursor-pointer ${
-                          options.mode === 'alpha'
-                            ? 'bg-slate-800 border-sky-500/80 text-white'
-                            : 'bg-slate-950/60 border-slate-800 text-slate-400 hover:text-slate-200'
-                        }`}
-                      >
-                        <span className="block font-medium">Alpha</span>
-                        <span className="text-[10px] text-slate-500 font-mono">Unblend</span>
+                        <span className="block font-medium">Texture fill</span>
+                        <span className="text-[10px] text-slate-500 font-mono">Star inpaint</span>
                       </button>
                       <button
                         type="button"
