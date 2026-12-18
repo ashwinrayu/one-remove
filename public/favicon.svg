@@ -1,17 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
-  <!-- Document Body Outline -->
-  <path d="M140 80 H300 L372 152 V400 C372 417.673 357.673 432 340 432 H140 C122.327 432 108 417.673 108 400 V112 C108 94.327 122.327 80 140 80 Z" stroke="#007BFF" stroke-width="28" stroke-linejoin="round" fill="#F0F7FF"/>
-  <!-- Folded Corner -->
-  <path d="M300 80 V152 H372" fill="#00A3FF" stroke="#007BFF" stroke-width="28" stroke-linejoin="round"/>
-  <!-- Photo Frame inside -->
-  <rect x="156" y="160" width="168" height="136" rx="16" fill="#70B0FF"/>
-  <!-- Mountain inside photo -->
-  <path d="M156 268 L208 204 L252 250 L276 224 L324 280 H156 Z" fill="#FFFFFF"/>
-  <!-- Sun inside photo -->
-  <circle cx="280" cy="196" r="16" fill="#FFFFFF"/>
-  <!-- Metadata Lines -->
-  <rect x="156" y="324" width="168" height="20" rx="10" fill="#70B0FF"/>
-  <rect x="156" y="364" width="112" height="20" rx="10" fill="#70B0FF"/>
-  <!-- Sparkle Star on bottom-right -->
-  <path d="M380 270 Q380 340 450 340 Q380 340 380 410 Q380 340 310 340 Q380 340 380 270 Z" fill="#00A3FF"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <rect width="64" height="64" rx="14" fill="#0F172A"/>
+  <rect x="2" y="2" width="60" height="60" rx="12" stroke="#38BDF8" stroke-opacity="0.35" stroke-width="2"/>
+  <path d="M32 14L36.2 27.8L50 32L36.2 36.2L32 50L27.8 36.2L14 32L27.8 27.8L32 14Z" stroke="#E2E8F0" stroke-width="2.5" stroke-linejoin="round"/>
+  <path d="M18 46L46 18" stroke="#38BDF8" stroke-width="3.5" stroke-linecap="round"/>
 </svg>

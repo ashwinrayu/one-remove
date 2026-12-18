@@ -16,7 +16,7 @@ export const Navbar: React.FC<NavbarProps> = ({ darkMode, onToggleDarkMode }) =>
         {/* Brand */}
         <div className="flex items-center space-x-2.5 select-none">
           <img
-            src="/logo-icon.png"
+            src="/favicon.svg"
             alt="One Remove"
             className="w-8 h-8 object-contain"
           />

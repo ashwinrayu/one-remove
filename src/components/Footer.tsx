@@ -6,7 +6,7 @@ export const Footer: React.FC = () => {
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-slate-500 dark:text-slate-400">
         <div className="flex items-center space-x-2.5">
           <img
-            src="/logo-icon.png"
+            src="/favicon.svg"
             alt="One Remove"
             className="w-6 h-6 object-contain"
           />
