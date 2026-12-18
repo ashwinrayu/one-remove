@@ -95,7 +95,7 @@ export const WatermarkRemover: React.FC = () => {
   // Slider & Magnifier UI
   const [sliderPosition, setSliderPosition] = useState<number>(50); // percentage 0-100
   const [isDraggingSlider, setIsDraggingSlider] = useState<boolean>(false);
-  const [imagePreviewMode, setImagePreviewMode] = useState<'compare' | 'box'>('compare');
+  const [imagePreviewMode, setImagePreviewMode] = useState<'compare' | 'box'>('box');
   const [showMagnifier, setShowMagnifier] = useState<boolean>(true);
   const [exportFormat, setExportFormat] = useState<'png' | 'jpeg' | 'webp'>('png');
   const [exportQuality, setExportQuality] = useState<number>(0.92);
@@ -313,12 +313,12 @@ export const WatermarkRemover: React.FC = () => {
     applyImageWatermarkClean(updated);
   };
 
-  const handleImageBoxDrag = useCallback(
-    (next: { x: number; y: number; width: number; height: number }) => {
-      if (!imageDimensions) return;
+  const computeImageOptionsFromBox = useCallback(
+    (next: { x: number; y: number; width: number; height: number }): WatermarkTunerOptions | null => {
+      if (!imageDimensions) return null;
       const base = getWatermarkInfo(imageDimensions.width, imageDimensions.height);
       const isDelogo = options.mode === 'delogo';
-      const updated: WatermarkTunerOptions = isDelogo
+      return isDelogo
         ? {
             ...options,
             offsetX: next.x - base.x,
@@ -335,11 +335,42 @@ export const WatermarkRemover: React.FC = () => {
             widthScale: 1.0,
             heightScale: 1.0,
           };
+    },
+    [imageDimensions, options]
+  );
+
+  // Fast 60fps update while dragging: updates box + sliders immediately without heavy full-PNG encoding
+  const handleImageBoxDrag = useCallback(
+    (next: { x: number; y: number; width: number; height: number }) => {
+      const updated = computeImageOptionsFromBox(next);
+      if (!updated) return;
+      const liveBox: WatermarkBox = {
+        x: next.x,
+        y: next.y,
+        width: next.width,
+        height: next.height,
+        size: Math.max(next.width, next.height),
+      };
+      setWatermarkBox(liveBox);
+      setOptions(updated);
+      setPreset('custom');
+      if (originalCanvasRef.current && workingCanvasRef.current) {
+        updateMagnifier(liveBox, originalCanvasRef.current, workingCanvasRef.current);
+      }
+    },
+    [computeImageOptionsFromBox, updateMagnifier]
+  );
+
+  // Full clean & PNG export runs once when the user releases the mouse/touch
+  const handleImageBoxCommit = useCallback(
+    (next: { x: number; y: number; width: number; height: number }) => {
+      const updated = computeImageOptionsFromBox(next);
+      if (!updated) return;
       setOptions(updated);
       setPreset('custom');
       applyImageWatermarkClean(updated);
     },
-    [imageDimensions, options, applyImageWatermarkClean]
+    [computeImageOptionsFromBox, applyImageWatermarkClean]
   );
 
   const handlePresetSelect = (presetKey: WatermarkPresetKey) => {
@@ -626,15 +657,15 @@ export const WatermarkRemover: React.FC = () => {
     renderVideoPreviewFromCache(resetOpts);
   };
 
-  const handleVideoBoxDrag = useCallback(
-    (next: { x: number; y: number; width: number; height: number }) => {
-      if (!videoDimensions) return;
+  const computeVideoOptionsFromBox = useCallback(
+    (next: { x: number; y: number; width: number; height: number }): WatermarkTunerOptions | null => {
+      if (!videoDimensions) return null;
       const isDelogo = (videoOptions.mode ?? 'delogo') === 'delogo';
       const base = isDelogo
         ? getVeo3TextWatermark(videoDimensions.width, videoDimensions.height)
         : getVeoWatermark(videoDimensions.width, videoDimensions.height);
 
-      const updated: WatermarkTunerOptions = isDelogo
+      return isDelogo
         ? {
             ...videoOptions,
             offsetX: next.x - base.x,
@@ -651,11 +682,39 @@ export const WatermarkRemover: React.FC = () => {
             widthScale: 1.0,
             heightScale: 1.0,
           };
+    },
+    [videoDimensions, videoOptions]
+  );
+
+  // Fast 60fps update while dragging video box
+  const handleVideoBoxDrag = useCallback(
+    (next: { x: number; y: number; width: number; height: number }) => {
+      const updated = computeVideoOptionsFromBox(next);
+      if (!updated) return;
+      const liveBox: WatermarkBox = {
+        x: next.x,
+        y: next.y,
+        width: next.width,
+        height: next.height,
+        size: Math.max(next.width, next.height),
+      };
+      setVideoWatermarkBox(liveBox);
+      setVideoOptions(updated);
+      setVideoPreset('custom');
+    },
+    [computeVideoOptionsFromBox]
+  );
+
+  // Re-render cleaned video preview once on mouse release
+  const handleVideoBoxCommit = useCallback(
+    (next: { x: number; y: number; width: number; height: number }) => {
+      const updated = computeVideoOptionsFromBox(next);
+      if (!updated) return;
       setVideoOptions(updated);
       setVideoPreset('custom');
       renderVideoPreviewFromCache(updated);
     },
-    [videoDimensions, videoOptions, renderVideoPreviewFromCache]
+    [computeVideoOptionsFromBox, renderVideoPreviewFromCache]
   );
 
   // Keyboard arrow-key 1px nudging (Shift + Arrow = 10px) for active image or video watermark box
@@ -1018,6 +1077,7 @@ export const WatermarkRemover: React.FC = () => {
                         box={watermarkBox}
                         lockAspect={options.mode !== 'delogo'}
                         onChangeBox={handleImageBoxDrag}
+                        onCommitBox={handleImageBoxCommit}
                       />
                     )}
                   </div>
@@ -1444,6 +1504,7 @@ export const WatermarkRemover: React.FC = () => {
                               box={videoWatermarkBox}
                               lockAspect={(videoOptions.mode ?? 'delogo') === 'alpha'}
                               onChangeBox={handleVideoBoxDrag}
+                              onCommitBox={handleVideoBoxCommit}
                             />
                           )}
                           <span className="absolute bottom-2 left-2 px-2 py-0.5 rounded bg-black/80 text-[10px] text-slate-400 border border-slate-800 pointer-events-none">

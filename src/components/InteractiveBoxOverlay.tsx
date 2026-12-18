@@ -3,21 +3,30 @@ import { WatermarkBox } from '../types';
 
 type DragHandle = 'move' | 'nw' | 'ne' | 'sw' | 'se';
 
+export interface BoxRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 interface InteractiveBoxOverlayProps {
   /** Native media dimensions in pixels */
   mediaWidth: number;
   mediaHeight: number;
   /** Current watermark bounding box in media pixel coordinates */
   box: WatermarkBox;
-  /** Lock aspect ratio when resizing (true for square sparkle alpha mode, false for rectangular delogo) */
+  /** Lock aspect ratio when resizing (true for square star mode, false for rectangular delogo) */
   lockAspect?: boolean;
-  /** Called continuously as the user drags or resizes with updated media-pixel box */
-  onChangeBox: (next: { x: number; y: number; width: number; height: number }) => void;
+  /** Called continuously at 60fps as the user drags or resizes */
+  onChangeBox: (next: BoxRect) => void;
+  /** Called once when the user releases the mouse/touch so heavy export encoding runs once */
+  onCommitBox?: (next: BoxRect) => void;
 }
 
 /**
- * Pixel-accurate draggable & resizable overlay that automatically accounts for
- * CSS `object-contain` letterboxing inside any responsive preview container.
+ * Rock-solid 60fps draggable & resizable overlay using synchronous window-level listeners.
+ * Automatically maps CSS coordinates through `object-contain` letterboxing to exact native media pixels.
  */
 export const InteractiveBoxOverlay: React.FC<InteractiveBoxOverlayProps> = ({
   mediaWidth,
@@ -25,16 +34,25 @@ export const InteractiveBoxOverlay: React.FC<InteractiveBoxOverlayProps> = ({
   box,
   lockAspect = false,
   onChangeBox,
+  onCommitBox,
 }) => {
   const overlayRef = useRef<HTMLDivElement>(null);
   const [containerSize, setContainerSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
-  const dragStateRef = useRef<{
-    handle: DragHandle;
-    startClientX: number;
-    startClientY: number;
-    startBox: { x: number; y: number; width: number; height: number };
-    scale: number;
-  } | null>(null);
+
+  const onChangeRef = useRef(onChangeBox);
+  const onCommitRef = useRef(onCommitBox);
+  const cleanupDragRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    onChangeRef.current = onChangeBox;
+    onCommitRef.current = onCommitBox;
+  }, [onChangeBox, onCommitBox]);
+
+  useEffect(() => {
+    return () => {
+      cleanupDragRef.current?.();
+    };
+  }, []);
 
   useEffect(() => {
     const el = overlayRef.current;
@@ -48,7 +66,11 @@ export const InteractiveBoxOverlay: React.FC<InteractiveBoxOverlayProps> = ({
     updateSize();
     const ro = new ResizeObserver(updateSize);
     ro.observe(el);
-    return () => ro.disconnect();
+    window.addEventListener('resize', updateSize);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('resize', updateSize);
+    };
   }, []);
 
   // Compute object-contain mapping between container CSS pixels and native media pixels
@@ -64,118 +86,181 @@ export const InteractiveBoxOverlay: React.FC<InteractiveBoxOverlayProps> = ({
 
   const boxLeft = padX + box.x * scale;
   const boxTop = padY + box.y * scale;
-  const boxW = Math.max(12, box.width * scale);
-  const boxH = Math.max(12, box.height * scale);
+  const boxW = Math.max(16, box.width * scale);
+  const boxH = Math.max(16, box.height * scale);
 
-  const startDrag = (handle: DragHandle, e: React.PointerEvent) => {
-    e.preventDefault();
-    e.stopPropagation();
-    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-    dragStateRef.current = {
-      handle,
-      startClientX: e.clientX,
-      startClientY: e.clientY,
-      startBox: { x: box.x, y: box.y, width: box.width, height: box.height },
-      scale: scale || 1,
+  const beginDrag = (
+    handle: DragHandle,
+    startClientX: number,
+    startClientY: number,
+    initialBox?: BoxRect
+  ) => {
+    // Clean up any stale drag listener first
+    cleanupDragRef.current?.();
+
+    const startBox: BoxRect = initialBox ?? {
+      x: box.x,
+      y: box.y,
+      width: box.width,
+      height: box.height,
     };
-  };
-
-  const onPointerMove = (e: React.PointerEvent) => {
-    const st = dragStateRef.current;
-    if (!st) return;
-    e.preventDefault();
-    e.stopPropagation();
-
-    const dx = Math.round((e.clientX - st.startClientX) / st.scale);
-    const dy = Math.round((e.clientY - st.startClientY) / st.scale);
-    const s = st.startBox;
+    let lastBox: BoxRect = startBox;
+    const activeScale = scale || 1;
     const minSize = 12;
 
-    if (st.handle === 'move') {
-      const nx = Math.max(0, Math.min(mediaWidth - s.width, s.x + dx));
-      const ny = Math.max(0, Math.min(mediaHeight - s.height, s.y + dy));
-      onChangeBox({ x: nx, y: ny, width: s.width, height: s.height });
-      return;
-    }
+    const computeNextBox = (clientX: number, clientY: number): BoxRect => {
+      const dx = Math.round((clientX - startClientX) / activeScale);
+      const dy = Math.round((clientY - startClientY) / activeScale);
 
-    let nx = s.x;
-    let ny = s.y;
-    let nw = s.width;
-    let nh = s.height;
+      if (handle === 'move') {
+        const nx = Math.max(0, Math.min(mediaWidth - startBox.width, startBox.x + dx));
+        const ny = Math.max(0, Math.min(mediaHeight - startBox.height, startBox.y + dy));
+        return { x: nx, y: ny, width: startBox.width, height: startBox.height };
+      }
 
-    if (st.handle === 'se') {
-      nw = Math.max(minSize, Math.min(mediaWidth - s.x, s.width + dx));
-      nh = lockAspect ? nw : Math.max(minSize, Math.min(mediaHeight - s.y, s.height + dy));
-      if (lockAspect) {
-        const clamped = Math.min(nw, mediaWidth - s.x, mediaHeight - s.y);
-        nw = clamped;
-        nh = clamped;
-      }
-    } else if (st.handle === 'sw') {
-      const right = s.x + s.width;
-      nw = Math.max(minSize, Math.min(right, s.width - dx));
-      nh = lockAspect ? nw : Math.max(minSize, Math.min(mediaHeight - s.y, s.height + dy));
-      if (lockAspect) {
-        const clamped = Math.min(nw, right, mediaHeight - s.y);
-        nw = clamped;
-        nh = clamped;
-      }
-      nx = right - nw;
-    } else if (st.handle === 'ne') {
-      const bottom = s.y + s.height;
-      nw = Math.max(minSize, Math.min(mediaWidth - s.x, s.width + dx));
-      nh = lockAspect ? nw : Math.max(minSize, Math.min(bottom, s.height - dy));
-      if (lockAspect) {
-        const clamped = Math.min(nw, mediaWidth - s.x, bottom);
-        nw = clamped;
-        nh = clamped;
-      }
-      ny = bottom - nh;
-    } else if (st.handle === 'nw') {
-      const right = s.x + s.width;
-      const bottom = s.y + s.height;
-      nw = Math.max(minSize, Math.min(right, s.width - dx));
-      nh = lockAspect ? nw : Math.max(minSize, Math.min(bottom, s.height - dy));
-      if (lockAspect) {
-        const clamped = Math.min(nw, right, bottom);
-        nw = clamped;
-        nh = clamped;
-      }
-      nx = right - nw;
-      ny = bottom - nh;
-    }
+      let nx = startBox.x;
+      let ny = startBox.y;
+      let nw = startBox.width;
+      let nh = startBox.height;
 
-    onChangeBox({ x: nx, y: ny, width: nw, height: nh });
+      if (handle === 'se') {
+        nw = Math.max(minSize, Math.min(mediaWidth - startBox.x, startBox.width + dx));
+        nh = lockAspect ? nw : Math.max(minSize, Math.min(mediaHeight - startBox.y, startBox.height + dy));
+        if (lockAspect) {
+          const clamped = Math.min(nw, mediaWidth - startBox.x, mediaHeight - startBox.y);
+          nw = clamped;
+          nh = clamped;
+        }
+      } else if (handle === 'sw') {
+        const right = startBox.x + startBox.width;
+        nw = Math.max(minSize, Math.min(right, startBox.width - dx));
+        nh = lockAspect ? nw : Math.max(minSize, Math.min(mediaHeight - startBox.y, startBox.height + dy));
+        if (lockAspect) {
+          const clamped = Math.min(nw, right, mediaHeight - startBox.y);
+          nw = clamped;
+          nh = clamped;
+        }
+        nx = right - nw;
+      } else if (handle === 'ne') {
+        const bottom = startBox.y + startBox.height;
+        nw = Math.max(minSize, Math.min(mediaWidth - startBox.x, startBox.width + dx));
+        nh = lockAspect ? nw : Math.max(minSize, Math.min(bottom, startBox.height - dy));
+        if (lockAspect) {
+          const clamped = Math.min(nw, mediaWidth - startBox.x, bottom);
+          nw = clamped;
+          nh = clamped;
+        }
+        ny = bottom - nh;
+      } else if (handle === 'nw') {
+        const right = startBox.x + startBox.width;
+        const bottom = startBox.y + startBox.height;
+        nw = Math.max(minSize, Math.min(right, startBox.width - dx));
+        nh = lockAspect ? nw : Math.max(minSize, Math.min(bottom, startBox.height - dy));
+        if (lockAspect) {
+          const clamped = Math.min(nw, right, bottom);
+          nw = clamped;
+          nh = clamped;
+        }
+        nx = right - nw;
+        ny = bottom - nh;
+      }
+
+      return { x: nx, y: ny, width: nw, height: nh };
+    };
+
+    const onMouseMove = (e: MouseEvent) => {
+      e.preventDefault();
+      lastBox = computeNextBox(e.clientX, e.clientY);
+      onChangeRef.current(lastBox);
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      if (e.touches.length > 0) {
+        e.preventDefault();
+        lastBox = computeNextBox(e.touches[0].clientX, e.touches[0].clientY);
+        onChangeRef.current(lastBox);
+      }
+    };
+
+    const cleanup = () => {
+      window.removeEventListener('mousemove', onMouseMove);
+      window.removeEventListener('mouseup', onEnd);
+      window.removeEventListener('touchmove', onTouchMove);
+      window.removeEventListener('touchend', onEnd);
+      window.removeEventListener('touchcancel', onEnd);
+      cleanupDragRef.current = null;
+    };
+
+    const onEnd = () => {
+      cleanup();
+      onCommitRef.current?.(lastBox);
+    };
+
+    // Attach synchronously right inside mousedown/touchstart — zero React render delay!
+    window.addEventListener('mousemove', onMouseMove);
+    window.addEventListener('mouseup', onEnd);
+    window.addEventListener('touchmove', onTouchMove, { passive: false });
+    window.addEventListener('touchend', onEnd);
+    window.addEventListener('touchcancel', onEnd);
+    cleanupDragRef.current = cleanup;
   };
 
-  const endDrag = (e: React.PointerEvent) => {
-    if (!dragStateRef.current) return;
-    dragStateRef.current = null;
-    try {
-      (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
-    } catch {
-      // ignore if already released
-    }
+  // Clicking anywhere on the media canvas immediately jumps the box there and begins dragging
+  const handleBackdropStart = (clientX: number, clientY: number) => {
+    const el = overlayRef.current;
+    if (!el || scale <= 0) return;
+    const rect = el.getBoundingClientRect();
+    const relX = clientX - rect.left - padX;
+    const relY = clientY - rect.top - padY;
+    const mediaX = Math.round(relX / scale - box.width / 2);
+    const mediaY = Math.round(relY / scale - box.height / 2);
+    const jumped: BoxRect = {
+      x: Math.max(0, Math.min(mediaWidth - box.width, mediaX)),
+      y: Math.max(0, Math.min(mediaHeight - box.height, mediaY)),
+      width: box.width,
+      height: box.height,
+    };
+    onChangeRef.current(jumped);
+    beginDrag('move', clientX, clientY, jumped);
   };
 
   const handleClass =
-    'absolute w-3 h-3 rounded-sm bg-sky-400 border border-slate-950 shadow-sm hover:scale-125 transition-transform';
+    'absolute w-3.5 h-3.5 rounded-sm bg-sky-400 border-2 border-slate-950 shadow-md hover:scale-125 transition-transform';
 
   return (
     <div
       ref={overlayRef}
-      className="absolute inset-0 pointer-events-none select-none z-20"
-      aria-label="Interactive watermark alignment box"
+      onMouseDown={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        handleBackdropStart(e.clientX, e.clientY);
+      }}
+      onTouchStart={(e) => {
+        if (e.touches.length > 0) {
+          e.stopPropagation();
+          handleBackdropStart(e.touches[0].clientX, e.touches[0].clientY);
+        }
+      }}
+      className="absolute inset-0 select-none z-20 cursor-crosshair"
+      style={{ touchAction: 'none' }}
+      aria-label="Interactive watermark alignment canvas"
     >
       {containerSize.w > 0 && (
         <div
           role="application"
           aria-label="Drag to reposition watermark box"
-          onPointerDown={(e) => startDrag('move', e)}
-          onPointerMove={onPointerMove}
-          onPointerUp={endDrag}
-          onPointerCancel={endDrag}
-          className="absolute pointer-events-auto cursor-move border-[1.5px] border-dashed border-sky-400 bg-sky-400/15 hover:bg-sky-400/20 transition-colors"
+          onMouseDown={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            beginDrag('move', e.clientX, e.clientY);
+          }}
+          onTouchStart={(e) => {
+            if (e.touches.length > 0) {
+              e.stopPropagation();
+              beginDrag('move', e.touches[0].clientX, e.touches[0].clientY);
+            }
+          }}
+          className="absolute cursor-move border-2 border-dashed border-sky-400 bg-sky-400/15 hover:bg-sky-400/25"
           style={{
             left: `${boxLeft}px`,
             top: `${boxTop}px`,
@@ -185,38 +270,36 @@ export const InteractiveBoxOverlay: React.FC<InteractiveBoxOverlayProps> = ({
           }}
         >
           {/* Corner Resize Handles */}
-          <div
-            onPointerDown={(e) => startDrag('nw', e)}
-            onPointerMove={onPointerMove}
-            onPointerUp={endDrag}
-            onPointerCancel={endDrag}
-            className={`${handleClass} -top-1.5 -left-1.5 cursor-nwse-resize`}
-            style={{ touchAction: 'none' }}
-          />
-          <div
-            onPointerDown={(e) => startDrag('ne', e)}
-            onPointerMove={onPointerMove}
-            onPointerUp={endDrag}
-            onPointerCancel={endDrag}
-            className={`${handleClass} -top-1.5 -right-1.5 cursor-nesw-resize`}
-            style={{ touchAction: 'none' }}
-          />
-          <div
-            onPointerDown={(e) => startDrag('sw', e)}
-            onPointerMove={onPointerMove}
-            onPointerUp={endDrag}
-            onPointerCancel={endDrag}
-            className={`${handleClass} -bottom-1.5 -left-1.5 cursor-nesw-resize`}
-            style={{ touchAction: 'none' }}
-          />
-          <div
-            onPointerDown={(e) => startDrag('se', e)}
-            onPointerMove={onPointerMove}
-            onPointerUp={endDrag}
-            onPointerCancel={endDrag}
-            className={`${handleClass} -bottom-1.5 -right-1.5 cursor-nwse-resize`}
-            style={{ touchAction: 'none' }}
-          />
+          {(['nw', 'ne', 'sw', 'se'] as const).map((corner) => {
+            const posClass =
+              corner === 'nw'
+                ? '-top-2 -left-2 cursor-nwse-resize'
+                : corner === 'ne'
+                  ? '-top-2 -right-2 cursor-nesw-resize'
+                  : corner === 'sw'
+                    ? '-bottom-2 -left-2 cursor-nesw-resize'
+                    : '-bottom-2 -right-2 cursor-nwse-resize';
+
+            return (
+              <div
+                key={corner}
+                data-handle={corner}
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  beginDrag(corner, e.clientX, e.clientY);
+                }}
+                onTouchStart={(e) => {
+                  if (e.touches.length > 0) {
+                    e.stopPropagation();
+                    beginDrag(corner, e.touches[0].clientX, e.touches[0].clientY);
+                  }
+                }}
+                className={`${handleClass} ${posClass}`}
+                style={{ touchAction: 'none' }}
+              />
+            );
+          })}
         </div>
       )}
     </div>
