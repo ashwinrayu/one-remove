@@ -71,6 +71,90 @@ export function removeWatermark(
 }
 
 /**
+ * Dissolves residual 1-2px dark/bright bevel halos along the watermark's steep alpha
+ * transition boundary (caused by JPEG 4:2:0 ringing, sRGB rounding, or sub-pixel shift).
+ *
+ * Operates ONLY on pixels where the alpha mask has a strong edge gradient; pixels in
+ * the clean interior and outside the mask are never blurred or modified.
+ */
+export function suppressWatermarkEdgeHalo(
+  imageData: ImageData,
+  alphaMap: Float32Array
+): void {
+  const w = imageData.width;
+  const h = imageData.height;
+  const data = imageData.data;
+
+  // Identify thin edge-halo pixels strictly on the steep alpha transition ring
+  const edgeWeight = new Float32Array(w * h);
+  let hasEdgePixels = false;
+
+  for (let r = 1; r < h - 1; r++) {
+    for (let c = 1; c < w - 1; c++) {
+      const idx = r * w + c;
+      const gx = alphaMap[idx + 1] - alphaMap[idx - 1];
+      const gy = alphaMap[(r + 1) * w + c] - alphaMap[(r - 1) * w + c];
+      const g = Math.sqrt(gx * gx + gy * gy);
+
+      // Steep alpha boundary ring (where bevel/JPEG ringing occurs)
+      if (g > 0.045) {
+        edgeWeight[idx] = Math.min(1, (g - 0.045) / 0.14);
+        hasEdgePixels = true;
+      }
+    }
+  }
+
+  if (!hasEdgePixels) return;
+
+  // Snapshot current unblended pixels so we sample clean interior + exterior neighbors
+  const src = new Uint8ClampedArray(data);
+  const radius = 3;
+
+  for (let r = radius; r < h - radius; r++) {
+    for (let c = radius; c < w - radius; c++) {
+      const idx = r * w + c;
+      const ew = edgeWeight[idx];
+      if (ew <= 0.01) continue;
+
+      let sumR = 0;
+      let sumG = 0;
+      let sumB = 0;
+      let sumW = 0;
+
+      for (let dy = -radius; dy <= radius; dy++) {
+        for (let dx = -radius; dx <= radius; dx++) {
+          if (dx === 0 && dy === 0) continue;
+          const nIdx = (r + dy) * w + (c + dx);
+          // Only sample from clean non-halo pixels (clean exterior or clean unblended interior)
+          const nClean = 1 - edgeWeight[nIdx];
+          if (nClean < 0.65) continue;
+
+          const dist2 = dx * dx + dy * dy;
+          const weight = nClean / dist2;
+          const p = nIdx * 4;
+          sumR += src[p] * weight;
+          sumG += src[p + 1] * weight;
+          sumB += src[p + 2] * weight;
+          sumW += weight;
+        }
+      }
+
+      if (sumW > 0) {
+        const p = idx * 4;
+        const estR = sumR / sumW;
+        const estG = sumG / sumW;
+        const estB = sumB / sumW;
+        // Blend smoothly according to edge strength
+        const blend = Math.min(0.95, ew * 0.95);
+        data[p] = Math.max(0, Math.min(255, Math.round(src[p] * (1 - blend) + estR * blend)));
+        data[p + 1] = Math.max(0, Math.min(255, Math.round(src[p + 1] * (1 - blend) + estG * blend)));
+        data[p + 2] = Math.max(0, Math.min(255, Math.round(src[p + 2] * (1 - blend) + estB * blend)));
+      }
+    }
+  }
+}
+
+/**
  * Computes standard baseline corner watermark geometry for a given width and height
  */
 export function getWatermarkInfo(width: number, height: number): WatermarkBox {
@@ -188,6 +272,28 @@ export function delogoRegion(
 
   const band = Math.max(0, Math.min(Math.floor(Math.min(bw, bh) / 3), Math.round(featherPx)));
 
+  // Pre-compute high-frequency grain/texture residual from the clean strip above/below
+  // so textured/grainy surfaces don't look artificially smooth after delogo
+  const topTexR = new Float32Array(bw);
+  const topTexG = new Float32Array(bw);
+  const topTexB = new Float32Array(bw);
+  for (let col = 0; col < bw; col++) {
+    const cL = Math.max(0, col - 2);
+    const cR = Math.min(bw - 1, col + 2);
+    let mR = 0;
+    let mG = 0;
+    let mB = 0;
+    const cnt = cR - cL + 1;
+    for (let k = cL; k <= cR; k++) {
+      mR += topR[k];
+      mG += topG[k];
+      mB += topB[k];
+    }
+    topTexR[col] = (topR[col] - mR / cnt) * 0.6;
+    topTexG[col] = (topG[col] - mG / cnt) * 0.6;
+    topTexB[col] = (topB[col] - mB / cnt) * 0.6;
+  }
+
   for (let row = 0; row < bh; row++) {
     const gy = y0 + row;
     const dTop = row + 1;
@@ -203,12 +309,17 @@ export function delogoRegion(
       const wRight = 1 / (dRight * dRight);
 
       const wSum = wTop + wBot + wLeft + wRight;
+      // Add subtle mirrored high-frequency surface texture to match surrounding film grain
+      const texCol = (col + row * 3) % bw;
       const estR =
-        (topR[col] * wTop + botR[col] * wBot + leftR[row] * wLeft + rightR[row] * wRight) / wSum;
+        (topR[col] * wTop + botR[col] * wBot + leftR[row] * wLeft + rightR[row] * wRight) / wSum +
+        topTexR[texCol];
       const estG =
-        (topG[col] * wTop + botG[col] * wBot + leftG[row] * wLeft + rightG[row] * wRight) / wSum;
+        (topG[col] * wTop + botG[col] * wBot + leftG[row] * wLeft + rightG[row] * wRight) / wSum +
+        topTexG[texCol];
       const estB =
-        (topB[col] * wTop + botB[col] * wBot + leftB[row] * wLeft + rightB[row] * wRight) / wSum;
+        (topB[col] * wTop + botB[col] * wBot + leftB[row] * wLeft + rightB[row] * wRight) / wSum +
+        topTexB[texCol];
 
       const idx = (gy * imgW + gx) * 4;
 
@@ -264,35 +375,39 @@ export function resolveBox(
 }
 
 /**
- * Builds interpolated alpha map aligned to ROI
+ * Builds interpolated alpha map aligned to ROI, supporting sub-pixel (subX, subY) positioning
  */
 export function buildAlpha(
   bgImg: CanvasImageSource,
   roi: { x: number; y: number; width: number; height: number },
   wm: WatermarkBox,
-  gain: number = 1
+  gain: number = 1,
+  subX: number = 0,
+  subY: number = 0
 ): Float32Array {
   const count = roi.width * roi.height;
   const alphaMap = new Float32Array(count);
-  const offX = wm.x - roi.x;
-  const offY = wm.y - roi.y;
+  const pad = 1;
+  const offX = wm.x - roi.x - pad;
+  const offY = wm.y - roi.y - pad;
 
+  const canvasSize = wm.size + pad * 2;
   const c = document.createElement('canvas');
-  c.width = wm.size;
-  c.height = wm.size;
+  c.width = canvasSize;
+  c.height = canvasSize;
   const cx = c.getContext('2d', { willReadFrequently: true });
   if (!cx) return alphaMap;
 
   cx.imageSmoothingEnabled = true;
   cx.imageSmoothingQuality = 'high';
-  cx.drawImage(bgImg, 0, 0, wm.size, wm.size);
-  const data = cx.getImageData(0, 0, wm.size, wm.size).data;
+  cx.drawImage(bgImg, pad + subX, pad + subY, wm.size, wm.size);
+  const data = cx.getImageData(0, 0, canvasSize, canvasSize).data;
 
-  for (let row = 0; row < wm.size; row++) {
-    for (let col = 0; col < wm.size; col++) {
+  for (let row = 0; row < canvasSize; row++) {
+    for (let col = 0; col < canvasSize; col++) {
       const ri = (offY + row) * roi.width + (offX + col);
       if (ri < 0 || ri >= count) continue;
-      const o = (row * wm.size + col) * 4;
+      const o = (row * canvasSize + col) * 4;
       const a = (Math.max(data[o], data[o + 1], data[o + 2]) / 255) * gain;
       alphaMap[ri] = a > 0 ? Math.min(a, MAX_ALPHA) : 0;
     }
@@ -1021,10 +1136,23 @@ export class WatermarkEngine {
     }
 
     const roi = getRoi(width, height, wm);
-    const alpha = buildAlpha(wm.size <= 48 ? this.bg48 : this.bg96, roi, wm, opts.gain ?? 1.0);
+    const alpha = buildAlpha(
+      wm.size <= 48 ? this.bg48 : this.bg96,
+      roi,
+      wm,
+      opts.gain ?? 1.0,
+      opts.subX ?? 0,
+      opts.subY ?? 0
+    );
 
     const roiImageData = ctx.getImageData(roi.x, roi.y, roi.width, roi.height);
     removeWatermark(roiImageData, alpha, { x: 0, y: 0, width: roi.width, height: roi.height });
+
+    // Dissolve any residual 1-2px dark/bright bevel halo on the steep star edge
+    if (opts.haloCleanup !== false) {
+      suppressWatermarkEdgeHalo(roiImageData, alpha);
+    }
+
     ctx.putImageData(roiImageData, roi.x, roi.y);
 
     return { wm, roi };

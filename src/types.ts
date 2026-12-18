@@ -47,6 +47,11 @@ export interface WatermarkTunerOptions {
   widthScale?: number;
   heightScale?: number;
   feather?: number;
+  /** Sub-pixel fine alignment offset in [-0.5, +0.5] pixels */
+  subX?: number;
+  subY?: number;
+  /** Automatically dissolve 1-2px dark/bright JPEG edge ringing along the star perimeter (default true) */
+  haloCleanup?: boolean;
 }
 
 export interface WatermarkCandidateMatch {

@@ -20,6 +20,7 @@ import {
   getRoi,
   removeWatermark,
   resolveBox,
+  suppressWatermarkEdgeHalo,
 } from './watermarkEngine';
 import {
   WatermarkBox,
@@ -191,9 +192,19 @@ export class VideoWatermarkEngine {
 
     // Reverse alpha compositing mode (Veo / Flow / Gemini 4-point sparkle)
     const roi = getRoi(width, height, wm);
-    const alpha = buildAlpha(this.engine.bg96, roi, wm, opts.gain ?? VIDEO_DEFAULTS.gain);
+    const alpha = buildAlpha(
+      wm.size <= 48 ? this.engine.bg48 : this.engine.bg96,
+      roi,
+      wm,
+      opts.gain ?? VIDEO_DEFAULTS.gain,
+      opts.subX ?? 0,
+      opts.subY ?? 0
+    );
     const px = ctx.getImageData(roi.x, roi.y, roi.width, roi.height);
     removeWatermark(px, alpha, { x: 0, y: 0, width: roi.width, height: roi.height });
+    if (opts.haloCleanup !== false) {
+      suppressWatermarkEdgeHalo(px, alpha);
+    }
     ctx.putImageData(px, roi.x, roi.y);
     return { wm, roi };
   }
@@ -508,6 +519,9 @@ export class VideoWatermarkEngine {
         delogoRegion(px, delogoLocalBox, feather);
       } else if (alpha) {
         removeWatermark(px, alpha, region);
+        if (opts.haloCleanup !== false) {
+          suppressWatermarkEdgeHalo(px, alpha);
+        }
       }
       ctx.putImageData(px, roi.x, roi.y);
 

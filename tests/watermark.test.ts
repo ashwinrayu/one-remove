@@ -3,6 +3,7 @@ import {
   calculateAlphaMap,
   removeWatermark,
   delogoRegion,
+  suppressWatermarkEdgeHalo,
   getWatermarkInfo,
   getAdaptiveImagePreset,
   resolveBox,
@@ -248,6 +249,64 @@ describe('Gemini Watermark Remover Engine', () => {
       expect(data[sentinelIdx]).toBe(199);
       expect(data[sentinelIdx + 1]).toBe(77);
       expect(data[sentinelIdx + 2]).toBe(33);
+    });
+  });
+
+  describe('suppressWatermarkEdgeHalo (Boundary Ring Dissolution)', () => {
+    it('dissolves dark 1px bevel halos on the alpha transition boundary while preserving interior & exterior', () => {
+      const w = 24;
+      const h = 24;
+      const data = new Uint8ClampedArray(w * h * 4);
+      const alpha = new Float32Array(w * h);
+
+      // Uniform bright studio background (225, 225, 225)
+      for (let i = 0; i < w * h; i++) {
+        data[i * 4] = 225;
+        data[i * 4 + 1] = 225;
+        data[i * 4 + 2] = 225;
+        data[i * 4 + 3] = 255;
+      }
+
+      // Create an alpha mask for a square star-like region (8..15, 8..15)
+      for (let y = 8; y <= 15; y++) {
+        for (let x = 8; x <= 15; x++) {
+          alpha[y * w + x] = 0.6;
+        }
+      }
+
+      // Inject a dark 1px bevel outline (RGB 140) right on the bottom boundary (y=15, x=9..14)
+      for (let x = 9; x <= 14; x++) {
+        const idx = (15 * w + x) * 4;
+        data[idx] = 140;
+        data[idx + 1] = 140;
+        data[idx + 2] = 140;
+      }
+
+      // Mark an untouched outside sentinel at (2, 2)
+      const extIdx = (2 * w + 2) * 4;
+      data[extIdx] = 50;
+      data[extIdx + 1] = 60;
+      data[extIdx + 2] = 70;
+
+      const mockImageData = {
+        width: w,
+        height: h,
+        data,
+        colorSpace: 'srgb',
+      } as unknown as ImageData;
+
+      suppressWatermarkEdgeHalo(mockImageData, alpha);
+
+      // The dark 140 halo at (12, 15) should be dissolved back close to 225 (> 215)
+      const haloIdx = (15 * w + 12) * 4;
+      expect(data[haloIdx]).toBeGreaterThan(215);
+      expect(data[haloIdx + 1]).toBeGreaterThan(215);
+      expect(data[haloIdx + 2]).toBeGreaterThan(215);
+
+      // Exterior pixel must remain 100% untouched
+      expect(data[extIdx]).toBe(50);
+      expect(data[extIdx + 1]).toBe(60);
+      expect(data[extIdx + 2]).toBe(70);
     });
   });
 });
