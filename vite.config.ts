@@ -13,7 +13,10 @@ export default defineConfig({
       name: 'strict-csp-production',
       transformIndexHtml(html, ctx) {
         if (!ctx.server) {
-          return html.replace(/connect-src [^;]+;/, "connect-src 'self' blob: data:;");
+          return html.replace(
+            /connect-src [^;]+;/,
+            "connect-src 'self' blob: data: https://huggingface.co https://*.hf.co;"
+          );
         }
         return html;
       },
@@ -52,6 +55,7 @@ export default defineConfig({
         clientsClaim: true,
         cleanupOutdatedCaches: true,
         globPatterns: ['**/*.{js,css,html,ico,png,svg,webp}'],
+        globIgnores: ['ort/**'],
       },
     }),
   ],

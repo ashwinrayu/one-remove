@@ -16,6 +16,7 @@ import {
   Info,
   StopCircle,
   Move,
+  Cpu,
 } from 'lucide-react';
 import {
   WatermarkEngine,
@@ -34,6 +35,7 @@ import {
   getVeo3TextWatermark,
 } from '../watermark/videoWatermarkEngine';
 import { InteractiveBoxOverlay } from './InteractiveBoxOverlay';
+import { lamaInpainter, isLaMaModelCached, LaMaProgress } from '../watermark/lamaInpainter';
 import {
   WatermarkBox,
   WatermarkCandidateMatch,
@@ -127,7 +129,14 @@ export const WatermarkRemover: React.FC = () => {
   const [videoError, setVideoError] = useState<string | null>(null);
 
   const [isLoadingVideoPreview, setIsLoadingVideoPreview] = useState<boolean>(false);
+  const [aiProgress, setAiProgress] = useState<LaMaProgress | null>(null);
+  const [isRunningAi, setIsRunningAi] = useState<boolean>(false);
+  const [isAiModelCached, setIsAiModelCached] = useState<boolean>(false);
   const videoOriginalCanvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    isLaMaModelCached().then(setIsAiModelCached).catch(() => {});
+  }, []);
   const videoCleanedCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const videoZoomOriginalRef = useRef<HTMLCanvasElement | null>(null);
   const videoZoomCleanedRef = useRef<HTMLCanvasElement | null>(null);
@@ -204,7 +213,48 @@ export const WatermarkRemover: React.FC = () => {
 
       ctx.drawImage(originalCanvasRef.current, 0, 0);
 
-      // Perform inverse alpha unblending on watermark ROI
+      // Perform watermark removal (sync mathematical modes vs local LaMa ONNX AI inpainting)
+      if (tunerOpts.mode === 'ai') {
+        const base = getWatermarkInfo(w, h);
+        const wm = resolveBox(base, w, h, tunerOpts);
+        setWatermarkBox(wm);
+        setIsRunningAi(true);
+        setImageError(null);
+
+        lamaInpainter
+          .inpaintCanvas(ctx, w, h, wm, (p) => setAiProgress(p))
+          .then(() => {
+            setIsAiModelCached(true);
+            workingCanvasRef.current = cleanCanvas;
+            setCleanedImageSrc(cleanCanvas.toDataURL('image/png'));
+            if (originalCanvasRef.current) {
+              updateMagnifier(wm, originalCanvasRef.current, cleanCanvas);
+            }
+            cleanCanvas.toBlob(
+              (blob) => {
+                if (!blob) return;
+                setCleanedBlob(blob);
+              },
+              exportFormat === 'png'
+                ? 'image/png'
+                : exportFormat === 'webp'
+                  ? 'image/webp'
+                  : 'image/jpeg',
+              exportQuality
+            );
+          })
+          .catch((err: any) => {
+            setImageError(
+              err?.message ||
+                'LaMa AI inpainting failed. Check your connection for the first-time model download or switch to Exact unblend.'
+            );
+          })
+          .finally(() => {
+            setIsRunningAi(false);
+          });
+        return;
+      }
+
       const { wm } = activeEngine.cleanCanvas(ctx, w, h, tunerOpts);
       workingCanvasRef.current = cleanCanvas;
       setWatermarkBox(wm);
@@ -317,8 +367,8 @@ export const WatermarkRemover: React.FC = () => {
     (next: { x: number; y: number; width: number; height: number }): WatermarkTunerOptions | null => {
       if (!imageDimensions) return null;
       const base = getWatermarkInfo(imageDimensions.width, imageDimensions.height);
-      const isDelogo = options.mode === 'delogo';
-      return isDelogo
+      const isRect = options.mode === 'delogo' || options.mode === 'ai';
+      return isRect
         ? {
             ...options,
             offsetX: next.x - base.x,
@@ -530,6 +580,27 @@ export const WatermarkRemover: React.FC = () => {
       if (!workCtx) return;
 
       workCtx.drawImage(origCanvas, 0, 0);
+
+      if (opts.mode === 'ai') {
+        setIsRunningAi(true);
+        setVideoError(null);
+        activeVideoEngine
+          .applyToCanvasAsync(workCtx, width, height, opts, (p) => setAiProgress(p))
+          .then(({ wm }) => {
+            setIsAiModelCached(true);
+            videoCleanedCanvasRef.current = workCanvas;
+            setVideoWatermarkBox(wm);
+            setVideoFrameCleaned(workCanvas.toDataURL('image/png'));
+          })
+          .catch((err: any) => {
+            setVideoError(err?.message || 'LaMa AI frame preview failed.');
+          })
+          .finally(() => {
+            setIsRunningAi(false);
+          });
+        return;
+      }
+
       const { wm } = activeVideoEngine.applyToCanvas(workCtx, width, height, opts);
       videoCleanedCanvasRef.current = workCanvas;
       setVideoWatermarkBox(wm);
@@ -663,12 +734,12 @@ export const WatermarkRemover: React.FC = () => {
   const computeVideoOptionsFromBox = useCallback(
     (next: { x: number; y: number; width: number; height: number }): WatermarkTunerOptions | null => {
       if (!videoDimensions) return null;
-      const isDelogo = (videoOptions.mode ?? 'delogo') === 'delogo';
-      const base = isDelogo
+      const isRect = (videoOptions.mode ?? 'delogo') === 'delogo' || videoOptions.mode === 'ai';
+      const base = isRect
         ? getVeo3TextWatermark(videoDimensions.width, videoDimensions.height)
         : getVeoWatermark(videoDimensions.width, videoDimensions.height);
 
-      return isDelogo
+      return isRect
         ? {
             ...videoOptions,
             offsetX: next.x - base.x,
@@ -793,9 +864,16 @@ export const WatermarkRemover: React.FC = () => {
     setVideoError(null);
 
     try {
-      const result = await activeVideoEngine.process(videoFile, videoOptions, (p) => {
-        setVideoProgress(Math.round(p * 100));
-      });
+      const result = await activeVideoEngine.process(
+        videoFile,
+        videoOptions,
+        (p) => {
+          setVideoProgress(Math.round(p * 100));
+        },
+        (aiP) => {
+          setAiProgress(aiP);
+        }
+      );
 
       setVideoCleanedBlob(result.blob);
       setVideoCleanedUrl(result.url);
@@ -1078,7 +1156,7 @@ export const WatermarkRemover: React.FC = () => {
                         mediaWidth={imageDimensions.width}
                         mediaHeight={imageDimensions.height}
                         box={watermarkBox}
-                        lockAspect={options.mode !== 'delogo'}
+                        lockAspect={options.mode !== 'delogo' && options.mode !== 'ai'}
                         onChangeBox={handleImageBoxDrag}
                         onCommitBox={handleImageBoxCommit}
                       />
@@ -1223,6 +1301,48 @@ export const WatermarkRemover: React.FC = () => {
                         <span className="text-[10px] text-slate-500 font-mono">Rect patch</span>
                       </button>
                     </div>
+
+                    {/* Industry-Standard Local Neural AI Inpaint (LaMa ONNX) */}
+                    <button
+                      type="button"
+                      disabled={isRunningAi}
+                      onClick={() => {
+                        const updated: WatermarkTunerOptions = { ...options, mode: 'ai' };
+                        setOptions(updated);
+                        applyImageWatermarkClean(updated);
+                      }}
+                      className={`w-full p-2.5 rounded-lg text-xs font-medium border text-left transition-colors cursor-pointer flex items-center justify-between disabled:opacity-60 ${
+                        options.mode === 'ai'
+                          ? 'bg-slate-800 border-sky-500/80 text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]'
+                          : 'bg-slate-950/60 border-slate-800 text-slate-300 hover:text-white hover:border-slate-700'
+                      }`}
+                    >
+                      <div className="flex items-center space-x-2">
+                        <Cpu className="w-4 h-4 text-sky-400 shrink-0" />
+                        <div>
+                          <span className="block font-medium">AI Inpaint (LaMa ONNX)</span>
+                          <span className="text-[10px] text-slate-400 font-mono">
+                            Local WebGPU/WASM · {isAiModelCached ? 'Cached locally' : '~198 MB 1-time download'}
+                          </span>
+                        </div>
+                      </div>
+                      {isRunningAi && <RefreshCw className="w-3.5 h-3.5 animate-spin text-sky-400 shrink-0" />}
+                    </button>
+
+                    {aiProgress && (isRunningAi || options.mode === 'ai') && (
+                      <div className="p-2.5 rounded-lg bg-slate-950/80 border border-slate-800 space-y-1.5 text-[11px]">
+                        <div className="flex items-center justify-between text-slate-300">
+                          <span className="truncate pr-2">{aiProgress.detail}</span>
+                          <span className="font-mono tabular-nums text-slate-200">{aiProgress.percent}%</span>
+                        </div>
+                        <div className="w-full h-1 rounded-full bg-slate-800 overflow-hidden">
+                          <div
+                            className="h-full bg-sky-400 transition-all duration-200"
+                            style={{ width: `${aiProgress.percent}%` }}
+                          />
+                        </div>
+                      </div>
+                    )}
                   </div>
 
                   {/* Preset Selector */}
@@ -1505,7 +1625,7 @@ export const WatermarkRemover: React.FC = () => {
                               mediaWidth={videoDimensions.width}
                               mediaHeight={videoDimensions.height}
                               box={videoWatermarkBox}
-                              lockAspect={(videoOptions.mode ?? 'delogo') !== 'delogo'}
+                              lockAspect={(videoOptions.mode ?? 'delogo') !== 'delogo' && videoOptions.mode !== 'ai'}
                               onChangeBox={handleVideoBoxDrag}
                               onCommitBox={handleVideoBoxCommit}
                             />
@@ -1663,8 +1783,54 @@ export const WatermarkRemover: React.FC = () => {
                         }`}
                       >
                         <span className="block font-medium">Veo 3 text logo ("Veo")</span>
-                        <span className="text-[10px] text-slate-400 font-mono">Bottom-right delogo patch</span>
+                        <span className="text-[10px] text-slate-400 font-mono">Fast delogo patch</span>
                       </button>
+
+                      <button
+                        type="button"
+                        disabled={isRunningAi}
+                        onClick={() => {
+                          const updated: WatermarkTunerOptions = {
+                            ...VEO3_TEXT_DEFAULTS,
+                            ...videoOptions,
+                            mode: 'ai',
+                          };
+                          setVideoOptions(updated);
+                          setVideoPreset('custom');
+                          renderVideoPreviewFromCache(updated);
+                        }}
+                        className={`p-2.5 rounded-lg text-xs font-medium border text-left transition-colors cursor-pointer flex items-center justify-between disabled:opacity-60 ${
+                          videoOptions.mode === 'ai'
+                            ? 'bg-slate-800 border-sky-500/80 text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]'
+                            : 'bg-slate-950/60 border-slate-800 text-slate-300 hover:text-white hover:border-slate-700'
+                        }`}
+                      >
+                        <div className="flex items-center space-x-2">
+                          <Cpu className="w-4 h-4 text-sky-400 shrink-0" />
+                          <div>
+                            <span className="block font-medium">AI Inpaint (LaMa ONNX)</span>
+                            <span className="text-[10px] text-slate-400 font-mono">
+                              Studio Veo 3 neural fill · {isAiModelCached ? 'Cached' : '~198 MB 1-time'}
+                            </span>
+                          </div>
+                        </div>
+                        {isRunningAi && <RefreshCw className="w-3.5 h-3.5 animate-spin text-sky-400 shrink-0" />}
+                      </button>
+
+                      {aiProgress && (isRunningAi || videoOptions.mode === 'ai') && (
+                        <div className="p-2.5 rounded-lg bg-slate-950/80 border border-slate-800 space-y-1.5 text-[11px]">
+                          <div className="flex items-center justify-between text-slate-300">
+                            <span className="truncate pr-2">{aiProgress.detail}</span>
+                            <span className="font-mono tabular-nums text-slate-200">{aiProgress.percent}%</span>
+                          </div>
+                          <div className="w-full h-1 rounded-full bg-slate-800 overflow-hidden">
+                            <div
+                              className="h-full bg-sky-400 transition-all duration-200"
+                              style={{ width: `${aiProgress.percent}%` }}
+                            />
+                          </div>
+                        </div>
+                      )}
 
                       <div className="grid grid-cols-2 gap-2">
                         <button

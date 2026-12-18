@@ -23,6 +23,7 @@ import {
   resolveBox,
   suppressWatermarkEdgeHalo,
 } from './watermarkEngine';
+import { lamaInpainter, LaMaProgress } from './lamaInpainter';
 import {
   WatermarkBox,
   WatermarkCandidateMatch,
@@ -103,8 +104,8 @@ export function getVeoWatermark(width: number, height: number): WatermarkBox {
 }
 
 /**
- * Resolves the active video watermark bounding box for either 'delogo' (Veo 3 text)
- * or 'alpha' (Veo/Flow 4-point sparkle) mode.
+ * Resolves the active video watermark bounding box for 'delogo'/'ai' (rectangular)
+ * or 'alpha'/'smart' (square sparkle) mode.
  */
 export function resolveVideoWatermarkBox(
   width: number,
@@ -112,7 +113,10 @@ export function resolveVideoWatermarkBox(
   opts: Partial<WatermarkTunerOptions> = {}
 ): WatermarkBox {
   const mode = opts.mode ?? 'delogo';
-  const base = mode === 'delogo' ? getVeo3TextWatermark(width, height) : getVeoWatermark(width, height);
+  const base =
+    mode === 'delogo' || mode === 'ai'
+      ? getVeo3TextWatermark(width, height)
+      : getVeoWatermark(width, height);
   return resolveBox(base, width, height, opts);
 }
 
@@ -212,6 +216,26 @@ export class VideoWatermarkEngine {
     }
     ctx.putImageData(px, roi.x, roi.y);
     return { wm, roi };
+  }
+
+  /**
+   * Async variant of applyToCanvas that supports local LaMa AI neural inpainting ('ai' mode)
+   * in addition to instant synchronous modes ('delogo', 'alpha', 'smart').
+   */
+  async applyToCanvasAsync(
+    ctx: CanvasRenderingContext2D,
+    width: number,
+    height: number,
+    opts: Partial<WatermarkTunerOptions> = {},
+    onAiProgress?: (p: LaMaProgress) => void
+  ): Promise<{ wm: WatermarkBox; roi: { x: number; y: number; width: number; height: number } }> {
+    const mode = opts.mode ?? 'delogo';
+    if (mode === 'ai') {
+      const wm = resolveVideoWatermarkBox(width, height, opts);
+      await lamaInpainter.inpaintCanvas(ctx, width, height, wm, onAiProgress);
+      return { wm, roi: { x: wm.x, y: wm.y, width: wm.width, height: wm.height } };
+    }
+    return this.applyToCanvas(ctx, width, height, opts);
   }
 
   /**
@@ -394,7 +418,8 @@ export class VideoWatermarkEngine {
   async process(
     file: File,
     opts: Partial<WatermarkTunerOptions> = {},
-    onProgress?: (progress: number) => void
+    onProgress?: (progress: number) => void,
+    onAiProgress?: (p: LaMaProgress) => void
   ): Promise<WatermarkVideoResult> {
     this.isCancelled = false;
 
@@ -432,7 +457,11 @@ export class VideoWatermarkEngine {
     let delogoLocalBox: { x: number; y: number; width: number; height: number } | null = null;
     const feather = opts.feather ?? VEO3_TEXT_DEFAULTS.feather ?? 3;
 
-    if (mode === 'delogo') {
+    if (mode === 'ai') {
+      await lamaInpainter.ensureLoaded(onAiProgress);
+    }
+
+    if (mode === 'delogo' || mode === 'ai') {
       const pad = 4;
       const rx = Math.max(0, wm.x - pad);
       const ry = Math.max(0, wm.y - pad);
@@ -525,21 +554,25 @@ export class VideoWatermarkEngine {
       sample.draw(ctx, 0, 0, width, height);
       sample.close();
 
-      // Process watermark region synchronously with zero extra bitmap allocations
-      const px = ctx.getImageData(roi.x, roi.y, roi.width, roi.height);
-      if (mode === 'delogo' && delogoLocalBox) {
-        delogoRegion(px, delogoLocalBox, feather);
-      } else if (alpha) {
-        if (mode === 'smart') {
-          inpaintStarMask(px, alpha, opts.feather ?? 2);
-        } else {
-          removeWatermark(px, alpha, region);
-          if (opts.haloCleanup !== false) {
-            suppressWatermarkEdgeHalo(px, alpha);
+      // Process watermark region
+      if (mode === 'ai') {
+        await lamaInpainter.inpaintCanvas(ctx, width, height, wm);
+      } else {
+        const px = ctx.getImageData(roi.x, roi.y, roi.width, roi.height);
+        if (mode === 'delogo' && delogoLocalBox) {
+          delogoRegion(px, delogoLocalBox, feather);
+        } else if (alpha) {
+          if (mode === 'smart') {
+            inpaintStarMask(px, alpha, opts.feather ?? 2);
+          } else {
+            removeWatermark(px, alpha, region);
+            if (opts.haloCleanup !== false) {
+              suppressWatermarkEdgeHalo(px, alpha);
+            }
           }
         }
+        ctx.putImageData(px, roi.x, roi.y);
       }
-      ctx.putImageData(px, roi.x, roi.y);
 
       await videoSource.add(timestamp, dur);
 

@@ -15,6 +15,7 @@ import {
   getVeo3TextWatermark,
   resolveVideoWatermarkBox,
 } from '../src/watermark/videoWatermarkEngine';
+import { computeLaMaCropBox, LAMA_INPUT_SIZE } from '../src/watermark/lamaInpainter';
 
 describe('Gemini Watermark Remover Engine', () => {
   describe('calculateAlphaMap', () => {
@@ -375,6 +376,32 @@ describe('Gemini Watermark Remover Engine', () => {
         }
       }
       expect(minValInStarBox).toBeGreaterThanOrEqual(210);
+    });
+  });
+
+  describe('computeLaMaCropBox (512x512 Native-Resolution Crop Geometry)', () => {
+    it('centers a 512x512 crop around a corner watermark on 4K images without exceeding bounds', () => {
+      const wm = { x: 3680, y: 2040, width: 120, height: 48, size: 120 };
+      const geom = computeLaMaCropBox(3840, 2160, wm, 6);
+
+      expect(geom.cropW).toBe(LAMA_INPUT_SIZE);
+      expect(geom.cropH).toBe(LAMA_INPUT_SIZE);
+      expect(geom.cropX).toBe(3840 - LAMA_INPUT_SIZE);
+      expect(geom.cropY).toBe(2160 - LAMA_INPUT_SIZE);
+      expect(geom.maskX).toBeGreaterThanOrEqual(0);
+      expect(geom.maskY).toBeGreaterThanOrEqual(0);
+      expect(geom.maskX + geom.maskW).toBeLessThanOrEqual(geom.cropW);
+      expect(geom.maskY + geom.maskH).toBeLessThanOrEqual(geom.cropH);
+    });
+
+    it('clamps crop cleanly for small images (< 512px)', () => {
+      const wm = { x: 200, y: 200, width: 48, height: 48, size: 48 };
+      const geom = computeLaMaCropBox(320, 320, wm, 6);
+
+      expect(geom.cropX).toBe(0);
+      expect(geom.cropY).toBe(0);
+      expect(geom.cropW).toBe(320);
+      expect(geom.cropH).toBe(320);
     });
   });
 });
